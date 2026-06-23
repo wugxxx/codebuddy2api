@@ -46,7 +46,7 @@ Key modules:
 | `src/routes/chat.ts` | `POST /v1/chat/completions` — OpenAI passthrough (stream) or aggregation (non-stream) |
 | `src/routes/messages.ts` | `POST /v1/messages` — Anthropic: translate request → upstream stream → translate SSE to Anthropic events |
 | `src/translate/anthropic.ts` | `anthropicRequestToOpenAI()`, `AnthropicStreamEncoder` (state machine: thinking/text/tool_use blocks), `aggregateToAnthropic()` |
-| `src/models.ts` | Curated model list (China edition: GLM/DeepSeek/Kimi/MiniMax/Hunyuan) + credits |
+| `src/models.ts` | `ModelInfo` type only — no static list. The catalog is fetched live from `/v3/config` at runtime |
 
 Tooling: `tools/capture.sh` + `tools/redact_dump.py` — mitmproxy capture that produced the protocol spec below (redacts keys).
 
@@ -65,8 +65,9 @@ This is hard-won from reverse-engineering the CodeBuddy CLI (`@tencent-ai/codebu
 
 1. **Upstream is stream-only.** `stream:false` returns `400 "Non-stream chat request is currently not supported"`. `forwardChat()` always sets `stream:true`. When a client requests non-stream, the route aggregates the SSE into a single object (`aggregateChunks` / `aggregateToAnthropic`).
 2. **No gzip required.** The CLI gzips request bodies (`product.internal.json: RequestBodyGzip:true`), but the server accepts plain JSON — verified. Do not add gzip.
-3. **Fingerprint headers are not auth-required** (minimal headers pass), but `upstream.ts` sends the full CLI fingerprint set (`X-IDE-*, X-Product, User-Agent, X-User-Id, x-codebuddy-request`) defensively against anti-abuse. Keep them.
-4. **`X-User-Id` is derived from the key** (`anonymous_` + last 8 chars). When pooling keys, this per-key fingerprint comes for free.
+3. **Fingerprint headers gate the model catalog.** `GET /v3/config` returns `models: null` with auth-only headers, but returns the **full live catalog** (incl. newest models) when the complete CLI fingerprint set (`X-IDE-*, X-Product, User-Agent, X-User-Id, x-codebuddy-request`) is sent. `fingerprintHeaders()` centralizes these; `upstream.ts` `refreshModels()/getCachedModels()` sync the catalog into `/v1/models` (60s TTL cache, dynamic-only — no static fallback, no env override). This works with API key auth — no OAuth needed.
+4. **Fingerprint headers are not auth-required for inference** (minimal headers pass `/v2/chat/completions`), but `upstream.ts` sends the full set defensively against anti-abuse.
+5. **`X-User-Id` is derived from the key** (`anonymous_` + last 8 chars). When pooling keys, this per-key fingerprint comes for free.
 
 ### CodeBuddy is NOT a Claude proxy
 
@@ -108,5 +109,5 @@ Expected: a content string, and a `tool_calls` array with `get_weather({city:"�
 
 - Touching `upstream.ts` headers or endpoint → re-verify with `tools/capture.sh` if unsure the server still accepts it.
 - Touching `translate/anthropic.ts` → test BOTH stream and non-stream, AND a tool_use round trip (both directions). The state machine is the most regression-prone file.
-- Adding a model → add to `src/models.ts` `MODELS` (id must match an upstream-supported model id).
+- Models → fully dynamic, no config: `/v1/models` fetches `/v3/config` (cached 60s). New upstream models appear automatically within a minute. There is no static list and no env override by design ("没有就是没有"). Note: the gateway passes `model` through to upstream **unvalidated** — `/v1/models` is display-only, so any id works at inference time regardless of the list.
 - Adding a route → register in `src/index.ts` and decide whether it's behind the auth middleware (default: yes; only `/`, `/health`, `/v1/models` are public).

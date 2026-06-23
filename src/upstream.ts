@@ -1,6 +1,8 @@
 import { config, log } from "./config";
+import type { ModelInfo } from "./models";
 
 const UPSTREAM_PATH = "/v2/chat/completions";
+const CONFIG_PATH = "/v3/config";
 
 export interface UpstreamResult {
   ok: boolean;
@@ -9,14 +11,11 @@ export interface UpstreamResult {
   headers: Headers;
 }
 
-function buildHeaders(key: string): Headers {
+/** 鉴权 + CLI 指纹头（实测：模型目录接口只有在带完整指纹头时才下发 models 数组） */
+export function fingerprintHeaders(key: string): Headers {
   const h = new Headers();
-  h.set("Content-Type", "application/json");
-  h.set("Accept", "text/event-stream");
-  // 鉴权：X-API-Key 与 Authorization 同一个 key（实测两者同值）
   h.set("X-API-Key", key);
   h.set("Authorization", `Bearer ${key}`);
-  // 指纹头（实测最小头即可通过，但补全更稳妥，防反作弊）
   h.set("x-codebuddy-request", "1");
   h.set("X-Product", "SaaS");
   h.set("X-IDE-Type", "CLI");
@@ -24,6 +23,13 @@ function buildHeaders(key: string): Headers {
   h.set("X-IDE-Version", "2.109.2");
   h.set("User-Agent", "CLI/2.109.2 CodeBuddy/2.109.2");
   h.set("X-User-Id", "anonymous_" + key.slice(-8));
+  return h;
+}
+
+function buildHeaders(key: string): Headers {
+  const h = fingerprintHeaders(key);
+  h.set("Content-Type", "application/json");
+  h.set("Accept", "text/event-stream");
   return h;
 }
 
@@ -64,4 +70,66 @@ export async function readError(resp: { body: ReadableStream<Uint8Array> | null 
   let out = "";
   for await (const chunk of resp.body) out += dec.decode(chunk, { stream: true });
   return out.slice(0, 500);
+}
+
+/** 动态拉取模型目录（GET /v3/config，必须带完整指纹头）。
+ *  成功返回 ModelInfo[]；失败返回 null。 */
+export async function fetchModelCatalog(key: string): Promise<ModelInfo[] | null> {
+  const h = fingerprintHeaders(key);
+  h.set("Accept", "application/json");
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 15_000);
+  try {
+    const resp = await fetch(config.endpoint + CONFIG_PATH, { method: "GET", headers: h, signal: ctrl.signal });
+    if (!resp.ok) {
+      log("warn", `拉取模型目录失败 HTTP ${resp.status}（无静态兜底，列表将为空）`);
+      return null;
+    }
+    const json = (await resp.json()) as { data?: { models?: unknown[] } | null } | null;
+    const arr = json?.data?.models;
+    if (!Array.isArray(arr)) return null;
+    const models: ModelInfo[] = arr
+      .map((m): ModelInfo | null => {
+        const x = m as Record<string, unknown>;
+        if (typeof x.id !== "string") return null;
+        return {
+          id: x.id,
+          name: (x.name as string) ?? x.id,
+          credits: typeof x.credits === "string" ? String(x.credits).replace(/\s*credits$/, "") : "—",
+          context: Number(x.maxInputTokens ?? x.maxAllowedSize ?? 0) || 0,
+          reasoning: Boolean(x.onlyReasoning ?? x.supportsReasoning),
+          multimodal: Boolean(x.supportsImages),
+        };
+      })
+      .filter((m): m is ModelInfo => m !== null);
+    return models;
+  } catch (e) {
+    log("warn", "拉取模型目录异常", { msg: (e as Error).message });
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// ── 模型目录缓存：60s TTL，避免每次 /v1/models 都打上游 ──
+const MODEL_TTL_MS = 60_000;
+let cachedModels: ModelInfo[] = [];
+let cachedAt = 0;
+
+export function getCachedModels(): ModelInfo[] {
+  return cachedModels;
+}
+
+/** 超过 TTL 则重新拉取；拉取失败不清空已有缓存（"没有就是没有"仅在首次/彻底失败时为空）。 */
+export async function refreshModels(key: string): Promise<ModelInfo[]> {
+  if (Date.now() - cachedAt < MODEL_TTL_MS) return cachedModels;
+  const list = await fetchModelCatalog(key);
+  if (list && list.length) {
+    cachedModels = list;
+    cachedAt = Date.now();
+    log("info", `模型目录已同步：${list.length} 个`);
+  } else if (cachedAt === 0) {
+    log("warn", "模型目录为空（上游未返回）");
+  }
+  return cachedModels;
 }

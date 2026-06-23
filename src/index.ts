@@ -4,10 +4,11 @@ import { config, log } from "./config";
 import { KeyPool } from "./pool";
 import { chatRoute } from "./routes/chat";
 import { messagesRoute } from "./routes/messages";
-import { MODELS } from "./models";
+import { refreshModels, getCachedModels } from "./upstream";
 
 const pool = new KeyPool(config.upstreamKeys);
 const app = new Hono();
+const firstUpstreamKey = config.upstreamKeys[0];
 
 app.use("*", async (c, next) => {
   if (c.req.path === "/" || c.req.path === "/health" || c.req.path === "/v1/models") return next();
@@ -25,21 +26,22 @@ app.get("/", (c) =>
     service: "codebuddy2api",
     upstream: config.endpoint,
     keys: pool.size(),
-    models: MODELS.length,
+    models: getCachedModels().length,
   }),
 );
 app.get("/health", (c) => c.json({ status: "ok", keys: pool.size() }));
-app.get("/v1/models", (c) =>
-  c.json({
+app.get("/v1/models", async (c) => {
+  if (firstUpstreamKey) await refreshModels(firstUpstreamKey);
+  return c.json({
     object: "list",
-    data: MODELS.map((m) => ({
+    data: getCachedModels().map((m) => ({
       id: m.id,
       object: "model",
       created: 0,
       owned_by: "codebuddy",
     })),
-  }),
-);
+  });
+});
 app.get("/admin/pool", (c) => c.json({ keys: pool.snapshot() }));
 
 app.route("/", chatRoute(pool));
@@ -55,3 +57,8 @@ if (config.gatewayKeys.size === 0) {
 serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (info) => {
   log("info", `codebuddy2api 监听 http://${config.host}:${info.port}`, { keys: pool.size() });
 });
+
+// 启动即预热模型目录缓存（失败不阻塞，/v1/models 被调用时会再试）
+if (firstUpstreamKey) {
+  refreshModels(firstUpstreamKey).catch((e) => log("warn", "模型目录预热失败", { msg: (e as Error).message }));
+}
