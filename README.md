@@ -1,0 +1,93 @@
+# codebuddy2api
+
+把 **腾讯云 CodeBuddy 订阅**（`CODEBUDDY_API_KEY`）转换成**标准 OpenAI / Anthropic 兼容 API**，支持多账号池化、粘性会话、自动 failover。
+
+> ⚠️ 仅用于学习研究。使用本项目可能违反腾讯云服务条款，风险自负。
+
+## 它做什么
+
+CodeBuddy CLI 的后端 `https://copilot.tencent.com/v2/chat/completions` 本质是一个**纯 OpenAI Chat Completions 推理接口**（带 gzip / 流式），用 `X-API-Key` + `Authorization: Bearer <key>` 鉴权。本网关：
+
+- 持有多个 CodeBuddy API Key 组成**账号池**，对外发你自己的网关 Key
+- 暴露：
+  - `POST /v1/chat/completions` —— OpenAI 兼容（流式透传 / 非流式聚合）
+  - `POST /v1/messages` —— Anthropic 兼容（双向协议转换，含 tool_use / thinking）
+  - `GET /v1/models` —— 模型列表
+  - `GET /admin/pool` —— 账号池状态
+- 支持 **function calling**（OpenAI tools 与 Anthropic tool_use 互通）
+- 上游强制流式；客户端要非流式时网关自动聚合
+
+## 快速开始
+
+```bash
+cp .env.example .env
+# 编辑 .env：
+#   GATEWAY_API_KEYS=你自己定的网关 key（给客户端用）
+#   CODEBUDDY_API_KEYS=多个 ck_xxx 用逗号分隔（从 https://copilot.tencent.com/profile/ 获取）
+npm install
+npm start
+```
+
+## 客户端接入
+
+**OpenAI 系（Codex / OpenWebUI / Cherry Studio / Continue / Cursor）**
+- Base URL: `http://your-host:8787/v1`
+- API Key: 你在 `GATEWAY_API_KEYS` 里设的值
+
+**Anthropic 系（Claude Code / opencode / Cline）**
+```bash
+export ANTHROPIC_BASE_URL=http://your-host:8787
+export ANTHROPIC_AUTH_TOKEN=你的网关key
+```
+> 注：中国版 CodeBuddy 只有国产模型（GLM / DeepSeek / Kimi / MiniMax / Hunyuan），没有 Claude。
+
+## 可用模型
+
+glm-5.1 · glm-5.0 · glm-5.0-turbo · glm-4.7 · deepseek-v4-pro · deepseek-v4-flash ·
+kimi-k2.6 · kimi-k2.5 · minimax-m3-play · minimax-m2.7 · hy3-preview-agent · hunyuan-chat 等（见 `/v1/models`）。
+每个模型有积分倍率（如 glm-5.1=x1.06，deepseek-v4-flash=x0.06）。
+
+## 账号池行为
+
+- **负载均衡**：每次请求选 inflight 最少的 key
+- **粘性会话**：同一会话（`x-codebuddy2api-session` 头或 `user` 字段）1 小时内复用同一 key
+- **failover**：上游 401/403 永久摘除该 key；429 冷却 60s；5xx 冷却 10s，并自动切换到下一个 key 重试（出流前）
+- **并发控制**：每 key 默认最多 4 并发（`MAX_CONCURRENCY_PER_KEY`）
+
+## 配置项（`.env`）
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `PORT` | 监听端口 | 8787 |
+| `GATEWAY_API_KEYS` | 网关自身的访问 key，逗号分隔 | — |
+| `CODEBUDDY_API_KEYS` | CodeBuddy 上游 key 池，逗号分隔 | — |
+| `CODEBUDDY_INTERNET_ENVIRONMENT` | `internal`=中国版，留空=海外版 | internal |
+| `CODEBUDDY_ENDPOINT` | 上游端点 | https://copilot.tencent.com |
+| `MAX_CONCURRENCY_PER_KEY` | 每 key 并发上限 | 4 |
+| `LOG_LEVEL` | debug/info/warn/error | info |
+
+## Docker
+
+```bash
+docker build -t codebuddy2api .
+docker run -p 8787:8787 -e GATEWAY_API_KEYS=sk-xxx -e CODEBUDDY_API_KEYS=ck_a,ck_b codebuddy2api
+```
+
+## 工具
+
+- `tools/capture.sh` + `tools/redact_dump.py` —— mitmproxy 抓包并脱敏分析 CodeBuddy 真实协议（开发用）
+
+## 协议参考（实测）
+
+```
+POST https://copilot.tencent.com/v2/chat/completions
+X-API-Key: <key>
+Authorization: Bearer <key>          # 与 X-API-Key 同值
+Content-Type: application/json
+Body: 标准 OpenAI chat/completions（必须 stream:true）
+响应: 标准 OpenAI SSE，delta 多一个 reasoning_content 字段
+```
+
+## License
+
+MIT

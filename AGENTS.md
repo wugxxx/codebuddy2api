@@ -1,0 +1,112 @@
+# AGENTS.md
+
+Guidance for AI agents (and humans) working in this repository.
+
+## What this is
+
+`codebuddy2api` is a gateway that turns a **腾讯云 CodeBuddy subscription** (`CODEBUDDY_API_KEY`) into a **standard OpenAI / Anthropic compatible API**. It holds a pool of CodeBuddy API keys, exposes OpenAI Chat Completions and Anthropic Messages endpoints, forwards requests to the CodeBuddy backend, and rotates / fails over across keys.
+
+Single-purpose, TypeScript, no external database, no billing — built for small-group account sharing.
+
+## Commands
+
+```bash
+npm install          # install deps
+npm run typecheck    # TypeScript typecheck (tsc --noEmit) — RUN BEFORE CONSIDERING WORK DONE
+npm start            # run the gateway (tsx src/index.ts), reads .env
+npm run dev          # run with auto-reload (tsx watch)
+```
+
+There is no test suite and no linter. The verification gate is **`npm run typecheck` must pass**, plus a manual smoke test against a live key (see "Manual smoke test" below).
+
+Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`.
+
+## Architecture
+
+Request flow:
+
+```
+client (OpenAI/Anthropic) → Hono app (src/index.ts, auth middleware)
+   → route (routes/chat.ts | routes/messages.ts)
+   → relay.acquireAndForward()  → pool picks a key → upstream.forwardChat()
+   → POST https://copilot.tencent.com/v2/chat/completions
+   → SSE streamed back, passthrough (OpenAI) or translated (Anthropic)
+```
+
+Key modules:
+
+| File | Responsibility |
+|---|---|
+| `src/index.ts` | Entry, Hono app, **auth middleware** (gateway API key), mounts routes, `/health`, `/v1/models`, `/admin/pool` |
+| `src/config.ts` | Loads `.env`, exports `config` + `log()`. Auth precedence: explicit `Authorization: Bearer` → `x-api-key` header |
+| `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap |
+| `src/upstream.ts` | `forwardChat()`: POST to `/v2/chat/completions` with `X-API-Key` + `Authorization: Bearer` (same key) + CLI fingerprint headers; **forces `stream:true`** |
+| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry; `iterateChunks()`: SSE → async generator of ChatChunk |
+| `src/sse.ts` | `SseLineBuffer` / `parseChunk` / `encodeChunk` / `aggregateChunks` (stream→non-stream) |
+| `src/routes/chat.ts` | `POST /v1/chat/completions` — OpenAI passthrough (stream) or aggregation (non-stream) |
+| `src/routes/messages.ts` | `POST /v1/messages` — Anthropic: translate request → upstream stream → translate SSE to Anthropic events |
+| `src/translate/anthropic.ts` | `anthropicRequestToOpenAI()`, `AnthropicStreamEncoder` (state machine: thinking/text/tool_use blocks), `aggregateToAnthropic()` |
+| `src/models.ts` | Curated model list (China edition: GLM/DeepSeek/Kimi/MiniMax/Hunyuan) + credits |
+
+Tooling: `tools/capture.sh` + `tools/redact_dump.py` — mitmproxy capture that produced the protocol spec below (redacts keys).
+
+## Critical domain knowledge (not obvious from code)
+
+This is hard-won from reverse-engineering the CodeBuddy CLI (`@tencent-ai/codebuddy-code`). **Do not assume standard OpenAI semantics blindly — read this.**
+
+### Upstream protocol (实测确认)
+
+- **Endpoint**: `POST https://copilot.tencent.com/v2/chat/completions` (China edition `internal`). Overseas edition endpoint differs (`https://www.codebuddy.ai`); set via `CODEBUDDY_ENDPOINT` + leave `CODEBUDDY_INTERNET_ENVIRONMENT` unset.
+- **Auth**: two headers, **same value**: `X-API-Key: <key>` AND `Authorization: Bearer <key>`.
+- **Request body**: standard OpenAI Chat Completions. Extra fields accepted for reasoning models: `reasoning_effort`, `reasoning_summary`, `verbosity` (all optional).
+- **Response**: standard OpenAI SSE (`object: chat.completion.chunk`, ends with `data: [DONE]`). The delta has one non-standard field: **`reasoning_content`** (the model's thinking tokens, separate from `content`).
+
+### Hard constraints
+
+1. **Upstream is stream-only.** `stream:false` returns `400 "Non-stream chat request is currently not supported"`. `forwardChat()` always sets `stream:true`. When a client requests non-stream, the route aggregates the SSE into a single object (`aggregateChunks` / `aggregateToAnthropic`).
+2. **No gzip required.** The CLI gzips request bodies (`product.internal.json: RequestBodyGzip:true`), but the server accepts plain JSON — verified. Do not add gzip.
+3. **Fingerprint headers are not auth-required** (minimal headers pass), but `upstream.ts` sends the full CLI fingerprint set (`X-IDE-*, X-Product, User-Agent, X-User-Id, x-codebuddy-request`) defensively against anti-abuse. Keep them.
+4. **`X-User-Id` is derived from the key** (`anonymous_` + last 8 chars). When pooling keys, this per-key fingerprint comes for free.
+
+### CodeBuddy is NOT a Claude proxy
+
+China-edition CodeBuddy exposes **only domestic models** (GLM, DeepSeek, Kimi, MiniMax, Hunyuan). There is no Claude. Anthropic clients (Claude Code, opencode) will work against this gateway but receive domestic models — this is expected, not a bug.
+
+### Protocol translation gotchas
+
+- **Anthropic tool_use ↔ OpenAI tool_calls**: handled in `src/translate/anthropic.ts`. Anthropic `tool_result` content blocks become OpenAI `role:tool` messages; OpenAI `tool_calls` deltas become Anthropic `tool_use` content blocks with `input_json_delta`. Block index allocation in `AnthropicStreamEncoder` is dynamic (thinking → text → tool:N).
+- **`reasoning_content` → Anthropic `thinking` blocks**: emitted as `{type:"thinking"}` content blocks with `thinking_delta`. Clients that don't support thinking ignore unknown block types.
+- **stop_reason mapping**: `stop→end_turn`, `length→max_tokens`, `tool_calls/function_call→tool_use`.
+
+## Conventions
+
+- **Language/runtime**: TypeScript, ESM (`"type":"module"`). Run via `tsx` in both dev and prod (NOT compiled `node dist/` — extensionless ESM imports don't resolve under plain node). `npm start` uses tsx.
+- **Code style**: strict TS. No comments unless explaining non-obvious logic. Mimic existing patterns.
+- **Imports**: relative, **no `.ts`/`.js` extension** (tsx resolves them; tsc with Bundler moduleResolution accepts extensionless). If you add `.ts` extensions, typecheck breaks.
+- **Logging**: use `log(level, msg, extra?)` from `src/config.ts`. Never `console.log` directly. Levels: debug/info/warn/error, controlled by `LOG_LEVEL`.
+- **Secrets**: never log raw keys. The pool logs only `id` = `"…"` + last 8 chars. `.env` is gitignored.
+- **Errors to clients**: OpenAI shape `{error:{message,type,...}}` with a valid HTTP status; Anthropic shape `{type:"error",error:{type,message}}`. Status must be cast to Hono's `ContentfulStatusCode` (see existing routes).
+
+## Manual smoke test (requires a valid key in `.env`)
+
+```bash
+npm start &
+# OpenAI non-stream
+curl -s localhost:8787/v1/chat/completions -H "Authorization: Bearer $GW_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"say OK"}],"stream":false,"max_tokens":10}'
+# Anthropic non-stream
+curl -s localhost:8787/v1/messages -H "x-api-key: $GW_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-flash","max_tokens":10,"messages":[{"role":"user","content":"say OK"}]}'
+# Function calling
+curl -s localhost:8787/v1/chat/completions -H "Authorization: Bearer $GW_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"glm-5.1","stream":false,"max_tokens":200,"messages":[{"role":"user","content":"查上海天气"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}' | jq '.choices[0].message.tool_calls'
+```
+
+Expected: a content string, and a `tool_calls` array with `get_weather({city:"上海"})`.
+
+## When you change something
+
+- Touching `upstream.ts` headers or endpoint → re-verify with `tools/capture.sh` if unsure the server still accepts it.
+- Touching `translate/anthropic.ts` → test BOTH stream and non-stream, AND a tool_use round trip (both directions). The state machine is the most regression-prone file.
+- Adding a model → add to `src/models.ts` `MODELS` (id must match an upstream-supported model id).
+- Adding a route → register in `src/index.ts` and decide whether it's behind the auth middleware (default: yes; only `/`, `/health`, `/v1/models` are public).
