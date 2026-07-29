@@ -12,6 +12,7 @@ CodeBuddy CLI 的后端 `https://copilot.tencent.com/v2/chat/completions` 本质
 - 暴露：
   - `POST /v1/chat/completions` —— OpenAI 兼容（流式透传 / 非流式聚合）
   - `POST /v1/messages` —— Anthropic 兼容（双向协议转换，含 tool_use / thinking）
+  - `POST /v1/responses` —— OpenAI Responses API 兼容（Codex CLI 等）
   - `GET /v1/models` —— 模型列表
   - `GET /admin/pool` —— 账号池状态
 - 支持 **function calling**（OpenAI tools 与 Anthropic tool_use 互通）

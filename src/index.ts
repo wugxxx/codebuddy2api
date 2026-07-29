@@ -4,6 +4,7 @@ import { config, log } from "./config";
 import { KeyPool } from "./pool";
 import { chatRoute } from "./routes/chat";
 import { messagesRoute } from "./routes/messages";
+import { responsesRoute } from "./routes/responses";
 import { refreshModels, getCachedModels } from "./upstream";
 
 const pool = new KeyPool(config.upstreamKeys);
@@ -46,6 +47,7 @@ app.get("/admin/pool", (c) => c.json({ keys: pool.snapshot() }));
 
 app.route("/", chatRoute(pool));
 app.route("/", messagesRoute(pool));
+app.route("/", responsesRoute(pool));
 
 if (pool.size() === 0) {
   log("error", "未配置 CODEBUDDY_API_KEYS，网关将无法转发任何请求");
