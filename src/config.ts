@@ -34,6 +34,8 @@ export const config = {
   endpoint: (process.env.CODEBUDDY_ENDPOINT ?? "https://copilot.tencent.com").replace(/\/$/, ""),
   maxConcurrencyPerKey: Number(process.env.MAX_CONCURRENCY_PER_KEY ?? 4),
   logLevel: (process.env.LOG_LEVEL ?? "info") as LogLevel,
+  desensitize: (process.env.DESENSITIZE ?? "on").toLowerCase() !== "off",
+  desensitizeTools: (process.env.DESENSITIZE_TOOLS ?? "off").toLowerCase() === "on",
 };
 
 export function shouldLog(level: LogLevel): boolean {

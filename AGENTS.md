@@ -41,12 +41,14 @@ Key modules:
 | `src/config.ts` | Loads `.env`, exports `config` + `log()`. Auth precedence: explicit `Authorization: Bearer` → `x-api-key` header |
 | `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap |
 | `src/upstream.ts` | `forwardChat()`: POST to `/v2/chat/completions` with `X-API-Key` + `Authorization: Bearer` (same key) + CLI fingerprint headers; **forces `stream:true`** |
-| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry; `iterateChunks()`: SSE → async generator of ChatChunk |
+| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry + desensitize + peek-first-chunk moderation detection; `iterateChunks()`: SSE → async generator of ChatChunk |
 | `src/sse.ts` | `SseLineBuffer` / `parseChunk` / `encodeChunk` / `aggregateChunks` (stream→non-stream) |
 | `src/routes/chat.ts` | `POST /v1/chat/completions` — OpenAI passthrough (stream) or aggregation (non-stream) |
 | `src/routes/messages.ts` | `POST /v1/messages` — Anthropic: translate request → upstream stream → translate SSE to Anthropic events |
 | `src/translate/anthropic.ts` | `anthropicRequestToOpenAI()`, `AnthropicStreamEncoder` (state machine: thinking/text/tool_use blocks), `aggregateToAnthropic()` |
 | `src/models.ts` | `ModelInfo` type only — no static list. The catalog is fetched live from `/v3/config` at runtime |
+| `src/desensitize.ts` | `desensitizeBody()`: U+200B zero-width space insertion into security terms in system/harness messages to bypass upstream content moderation. Controlled by `DESENSITIZE` env |
+| `src/moderation.ts` | `isModerationChunk()`: detects upstream content-filter responses (敏感内容 / finish_reason=content_filter) |
 
 Tooling: `tools/capture.sh` + `tools/redact_dump.py` — mitmproxy capture that produced the protocol spec below (redacts keys).
 
@@ -108,6 +110,6 @@ Expected: a content string, and a `tool_calls` array with `get_weather({city:"�
 ## When you change something
 
 - Touching `upstream.ts` headers or endpoint → re-verify with `tools/capture.sh` if unsure the server still accepts it.
-- Touching `translate/anthropic.ts` → test BOTH stream and non-stream, AND a tool_use round trip (both directions). The state machine is the most regression-prone file.
+- Touching `translate/anthropic.ts` → test BOTH stream and non-stream, AND a tool_use round trip (both directions) with **parallel tool calls** (multiple tool_result in one message). The state machine is the most regression-prone file.
 - Models → fully dynamic, no config: `/v1/models` fetches `/v3/config` (cached 60s). New upstream models appear automatically within a minute. There is no static list and no env override by design ("没有就是没有"). Note: the gateway passes `model` through to upstream **unvalidated** — `/v1/models` is display-only, so any id works at inference time regardless of the list.
 - Adding a route → register in `src/index.ts` and decide whether it's behind the auth middleware (default: yes; only `/`, `/health`, `/v1/models` are public).

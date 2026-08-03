@@ -13,7 +13,8 @@ export function anthropicRequestToOpenAI(req: Record<string, unknown>): Record<s
   // messages
   for (const m of (req.messages as Array<Record<string, unknown>>) ?? []) {
     const role = m.role === "assistant" ? "assistant" : "user";
-    messages.push(translateMessage(role, m.content));
+    const translated = translateMessage(role, m.content);
+    for (const t of translated) messages.push(t);
   }
   out.messages = messages;
 
@@ -55,30 +56,31 @@ function blockToOpenAiText(content: unknown): string {
   return "";
 }
 
-/** 把 Anthropic 一条 message 的 content 翻译成 OpenAI message */
-function translateMessage(role: string, content: unknown): Record<string, unknown> {
-  if (typeof content === "string") return { role, content };
+/** 把 Anthropic 一条 message 的 content 翻译成 OpenAI messages（可能拆成多条）。 */
+function translateMessage(role: string, content: unknown): Array<Record<string, unknown>> {
+  if (typeof content === "string") return [{ role, content }];
 
   const arr = content as Array<Record<string, unknown>>;
-  if (!Array.isArray(arr)) return { role, content: "" };
+  if (!Array.isArray(arr)) return [{ role, content: "" }];
 
-  // tool_result 块要拆成独立的 role:tool 消息；其余块拼进 content 数组
-  const parts: unknown[] = [];
+  const parts: Array<Record<string, unknown>> = [];
   const toolResults: Array<Record<string, unknown>> = [];
+  const assistantTexts: string[] = [];
+  const toolCalls: Array<Record<string, unknown>> = [];
+
   for (const b of arr) {
-    if (b.type === "text") parts.push({ type: "text", text: b.text });
-    else if (b.type === "image") {
+    if (b.type === "text") {
+      assistantTexts.push(b.text as string);
+      parts.push({ type: "text", text: b.text });
+    } else if (b.type === "image") {
       const src = b.source as Record<string, unknown>;
       parts.push({
         type: "image_url",
         image_url: { url: `data:${src.media_type};base64,${src.data}` },
       });
     } else if (b.type === "tool_use") {
-      parts.push({
-        role: "assistant",
-        tool_calls: [
-          { id: b.id, type: "function", function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) } },
-        ],
+      toolCalls.push({
+        id: b.id, type: "function", function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) },
       });
     } else if (b.type === "tool_result") {
       toolResults.push({
@@ -86,35 +88,34 @@ function translateMessage(role: string, content: unknown): Record<string, unknow
         tool_call_id: b.tool_use_id,
         content: typeof b.content === "string" ? b.content : blockToOpenAiText(b.content),
       });
-    } else if (b.type === "thinking") {
-      // thinking 块在 OpenAI 侧无对应，丢弃（保留 reasoning_content 由上游模型产生）
     }
   }
 
-  // 注意：assistant 的 tool_use 必须是独立消息（role:assistant + tool_calls，无 content）
-  // 上面的逻辑把 assistant 消息的 tool_use 块压成了 parts 里一个 role:assistant 对象——
-  // 这里做一次规整：如果 parts 里有 assistant 子对象，整体返回时需要拆分。
-  // 为简化：调用方按消息级别处理，本函数假设一条 message 要么是纯文本/图片，要么是 tool_use。
-  if (toolResults.length) {
-    // tool_result 必须紧跟 assistant tool_calls；返回第一条 tool 结果，其余由上层处理。
-    // 这里简化：若全是 tool_result，返回第一条 role:tool
-    return toolResults[0];
+  const out: Array<Record<string, unknown>> = [];
+
+  if (assistantTexts.length || parts.some((p) => p.type === "image_url")) {
+    const textContent = assistantTexts.length === 1 ? assistantTexts[0] : assistantTexts.join("\n");
+    const textParts = parts.filter((p) => p.type === "text" || p.type === "image_url");
+    if (textParts.length === 1 && textParts[0].type === "text") {
+      out.push({ role, content: textContent });
+    } else if (textParts.length > 0) {
+      out.push({ role, content: textParts });
+    }
   }
 
-  // 若该 assistant 消息含 tool_use，返回带 tool_calls 的 assistant 消息
-  const toolCallPart = parts.find(
-    (p): p is Record<string, unknown> => typeof p === "object" && p !== null && "tool_calls" in p,
-  );
-  if (toolCallPart && role === "assistant") {
-    return { role: "assistant", tool_calls: toolCallPart.tool_calls };
+  if (toolCalls.length) {
+    out.push({ role: "assistant", tool_calls: toolCalls });
   }
 
-  // 普通：content 用字符串（单文本）或数组（多模态）
-  const filtered = parts.filter((p) => typeof p === "object" && p !== null && !("tool_calls" in (p as object)));
-  if (filtered.length === 1 && (filtered[0] as Record<string, unknown>).type === "text") {
-    return { role, content: (filtered[0] as Record<string, unknown>).text };
+  for (const tr of toolResults) {
+    out.push(tr);
   }
-  return { role, content: filtered.length ? filtered : "" };
+
+  if (!out.length) {
+    return [{ role, content: "" }];
+  }
+
+  return out;
 }
 
 // ───────────────────────────── 响应：OpenAI chunk → Anthropic SSE ─────────────────────────────

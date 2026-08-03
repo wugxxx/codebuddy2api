@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { log } from "../config";
 import { acquireAndForward, iterateChunks } from "../relay";
 import { AnthropicStreamEncoder, aggregateToAnthropic, anthropicRequestToOpenAI } from "../translate/anthropic";
+import { MODERATION_ERROR } from "../moderation";
 import type { KeyPool } from "../pool";
 
 export function messagesRoute(pool: KeyPool) {
@@ -37,12 +38,18 @@ export function messagesRoute(pool: KeyPool) {
       );
     }
 
+    if (acquired.moderation) {
+      log("warn", `messages moderation hit → key ${acquired.state.id}`);
+      return c.json(JSON.parse(MODERATION_ERROR), 400 as ContentfulStatusCode);
+    }
+
     log("info", `messages → key ${acquired.state.id}`, { model, stream: clientStream });
 
     if (clientStream) {
       c.header("Content-Type", "text/event-stream");
       c.header("Cache-Control", "no-cache");
       c.header("Connection", "keep-alive");
+      c.header("X-Accel-Buffering", "no");
       const { readable, writable } = new TransformStream();
       (async () => {
         const writer = writable.getWriter();

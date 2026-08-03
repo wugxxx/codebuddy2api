@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { log } from "../config";
 import { acquireAndForward, iterateChunks } from "../relay";
 import { responsesRequestToChat, ResponsesStreamConverter } from "../translate/responses";
+import { MODERATION_ERROR } from "../moderation";
 import type { KeyPool } from "../pool";
 
 export function responsesRoute(pool: KeyPool) {
@@ -29,7 +30,6 @@ export function responsesRoute(pool: KeyPool) {
     chatBody.stream = true;
     if (!chatBody.stream_options) chatBody.stream_options = { include_usage: true };
 
-    // Responses API 默认流式
     const clientStream = body.stream !== false;
     const model = (chatBody.model as string) ?? "auto";
     const sessionKey =
@@ -49,6 +49,11 @@ export function responsesRoute(pool: KeyPool) {
         },
         status,
       );
+    }
+
+    if (acquired.moderation) {
+      log("warn", `responses moderation hit → key ${acquired.state.id}`);
+      return c.json(JSON.parse(MODERATION_ERROR), 400 as ContentfulStatusCode);
     }
 
     log("info", `responses → key ${acquired.state.id}`, { model, stream: clientStream });

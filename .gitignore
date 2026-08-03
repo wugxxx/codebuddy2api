@@ -3,3 +3,5 @@ dist/
 .env
 *.log
 /tmp/
+.agents/
+skills-lock.json

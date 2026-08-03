@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { log } from "../config";
 import { acquireAndForward, iterateChunks } from "../relay";
 import { aggregateChunks, encodeChunk, DONE_FRAME } from "../sse";
+import { MODERATION_ERROR } from "../moderation";
 import type { KeyPool } from "../pool";
 
 export function chatRoute(pool: KeyPool) {
@@ -16,7 +17,7 @@ export function chatRoute(pool: KeyPool) {
       return c.json({ error: { message: "Invalid JSON body", type: "invalid_request_error" } }, 400);
     }
 
-    const clientStream = body.stream === true; // OpenAI 默认非流式；上游强制流式，由网关聚合
+    const clientStream = body.stream === true;
     const sessionKey =
       c.req.header("x-codebuddy2api-session") ||
       (typeof body.user === "string" ? body.user : undefined);
@@ -36,16 +37,21 @@ export function chatRoute(pool: KeyPool) {
       );
     }
 
+    if (acquired.moderation) {
+      log("warn", `chat/completions moderation hit → key ${acquired.state.id}`);
+      return c.json(JSON.parse(MODERATION_ERROR), 400 as ContentfulStatusCode);
+    }
+
     log("info", `chat/completions → key ${acquired.state.id}`, {
       model: body.model,
       stream: clientStream,
     });
 
-    // 上游始终流式；客户端要流式 → 直接透传 SSE
     if (clientStream) {
       c.header("Content-Type", "text/event-stream");
       c.header("Cache-Control", "no-cache");
       c.header("Connection", "keep-alive");
+      c.header("X-Accel-Buffering", "no");
       const { readable, writable } = new TransformStream();
       (async () => {
         const writer = writable.getWriter();
@@ -64,10 +70,15 @@ export function chatRoute(pool: KeyPool) {
       return c.body(readable);
     }
 
-    // 客户端要非流式 → 聚合 SSE 为单个 chat.completion
     const chunks = [];
     for await (const ch of iterateChunks(acquired.result.body)) chunks.push(ch);
     const agg = aggregateChunks(chunks);
+    if (!agg) {
+      return c.json(
+        { error: { message: "Upstream returned empty stream", type: "upstream_error" } },
+        502 as ContentfulStatusCode,
+      );
+    }
     return c.json(agg);
   });
 

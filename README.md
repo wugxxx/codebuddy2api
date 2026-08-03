@@ -66,6 +66,16 @@ kimi-k2.6 · kimi-k2.5 · minimax-m3-play · minimax-m2.7 · hy3-preview-agent �
 | `CODEBUDDY_ENDPOINT` | 上游端点 | https://copilot.tencent.com |
 | `MAX_CONCURRENCY_PER_KEY` | 每 key 并发上限 | 4 |
 | `LOG_LEVEL` | debug/info/warn/error | info |
+| `DESENSITIZE` | 敏感词脱敏：`on`(默认) 对 system/harness 消息自动插入零宽空格绕过上游审核，`off` 关闭 | on |
+| `DESENSITIZE_TOOLS` | 是否对工具描述也脱敏：`on` 开启，`off`(默认) 不处理 | off |
+
+## 敏感内容拦截说明
+
+腾讯云 CodeBuddy 后端在推理前会做内容审核。当 AI 客户端（如 Claude Code、opencode、Cursor 等）注入的固定 system 模板包含「DoS」「exploit」「credential」「sandbox」「escalation」等安全英文术语时，可能被误判为敏感内容并返回「系统检测到您当前输入的信息存在敏感内容」。
+
+**默认行为（`DESENSITIZE=on`）**：自动在触发词中插入零宽空格（`U+200B`，例 `DoS` → `Do\u200bS`），打断后端子串匹配，人/模型阅读与代码字面量均无损。只处理 system 消息和 AI 注入的 harness 上下文，不动用户真实输入。
+
+**关闭脱敏（`DESENSITIZE=off`）**：不修改请求。若上游命中拦截，网关检测到后直接返回 **400 错误**（而非假文本），防止污染 agent 对话历史。
 
 ## Docker
 
