@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { log } from "../config";
+import { log, ensureReasoningEffort } from "../config";
 import { acquireAndForward, iterateChunks } from "../relay";
 import { AnthropicStreamEncoder, aggregateToAnthropic, anthropicRequestToOpenAI } from "../translate/anthropic";
 import { MODERATION_ERROR } from "../moderation";
@@ -19,6 +19,7 @@ export function messagesRoute(pool: KeyPool) {
 
     const clientStream = req.stream === true;
     const openaiBody = anthropicRequestToOpenAI(req);
+    ensureReasoningEffort(openaiBody);
     const model = (req.model as string) ?? "deepseek-v4-flash";
     const sessionKey =
       c.req.header("x-codebuddy2api-session") ||

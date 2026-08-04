@@ -4,7 +4,7 @@ Guidance for AI agents (and humans) working in this repository.
 
 ## What this is
 
-`codebuddy2api` is a gateway that turns a **腾讯云 CodeBuddy subscription** (`CODEBUDDY_API_KEY`) into a **standard OpenAI / Anthropic compatible API**. It holds a pool of CodeBuddy API keys, exposes OpenAI Chat Completions and Anthropic Messages endpoints, forwards requests to the CodeBuddy backend, and rotates / fails over across keys.
+`codebuddy2api` is a gateway that turns a **腾讯云 CodeBuddy subscription** (`CODEBUDDY_API_KEY`) into a **standard OpenAI / Anthropic compatible API**. It holds a pool of CodeBuddy API keys, exposes OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages endpoints, forwards requests to the CodeBuddy backend, and rotates / fails over across keys.
 
 Single-purpose, TypeScript, no external database, no billing — built for small-group account sharing.
 
@@ -19,7 +19,7 @@ npm run dev          # run with auto-reload (tsx watch)
 
 There is no test suite and no linter. The verification gate is **`npm run typecheck` must pass**, plus a manual smoke test against a live key (see "Manual smoke test" below).
 
-Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`.
+Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`. Optional: `DEFAULT_REASONING_EFFORT` (default reasoning strength, `high` by default; empty disables injection).
 
 ## Architecture
 
@@ -27,10 +27,10 @@ Request flow:
 
 ```
 client (OpenAI/Anthropic) → Hono app (src/index.ts, auth middleware)
-   → route (routes/chat.ts | routes/messages.ts)
+   → route (routes/chat.ts | routes/messages.ts | routes/responses.ts)
    → relay.acquireAndForward()  → pool picks a key → upstream.forwardChat()
    → POST https://copilot.tencent.com/v2/chat/completions
-   → SSE streamed back, passthrough (OpenAI) or translated (Anthropic)
+   → SSE streamed back, passthrough (OpenAI) or translated (Anthropic / Responses)
 ```
 
 Key modules:
@@ -45,7 +45,9 @@ Key modules:
 | `src/sse.ts` | `SseLineBuffer` / `parseChunk` / `encodeChunk` / `aggregateChunks` (stream→non-stream) |
 | `src/routes/chat.ts` | `POST /v1/chat/completions` — OpenAI passthrough (stream) or aggregation (non-stream) |
 | `src/routes/messages.ts` | `POST /v1/messages` — Anthropic: translate request → upstream stream → translate SSE to Anthropic events |
+| `src/routes/responses.ts` | `POST /v1/responses` — OpenAI Responses API (Codex CLI etc.): translate request → upstream stream → translate SSE to Responses events; non-stream aggregates |
 | `src/translate/anthropic.ts` | `anthropicRequestToOpenAI()`, `AnthropicStreamEncoder` (state machine: thinking/text/tool_use blocks), `aggregateToAnthropic()` |
+| `src/translate/responses.ts` | `responsesRequestToChat()` (Responses → Chat body, incl. `reasoning_effort` passthrough), `ResponsesStreamConverter` (Chat SSE → Responses events, non-stream response via `getNonStreamResponse()`). Ported from `responses_adapter.py` |
 | `src/models.ts` | `ModelInfo` type only — no static list. The catalog is fetched live from `/v3/config` at runtime |
 | `src/desensitize.ts` | `desensitizeBody()`: U+200B zero-width space insertion into security terms in system/harness messages to bypass upstream content moderation. Controlled by `DESENSITIZE` env |
 | `src/moderation.ts` | `isModerationChunk()`: detects upstream content-filter responses (敏感内容 / finish_reason=content_filter) |
@@ -61,6 +63,7 @@ This is hard-won from reverse-engineering the CodeBuddy CLI (`@tencent-ai/codebu
 - **Endpoint**: `POST https://copilot.tencent.com/v2/chat/completions` (China edition `internal`). Overseas edition endpoint differs (`https://www.codebuddy.ai`); set via `CODEBUDDY_ENDPOINT` + leave `CODEBUDDY_INTERNET_ENVIRONMENT` unset.
 - **Auth**: two headers, **same value**: `X-API-Key: <key>` AND `Authorization: Bearer <key>`.
 - **Request body**: standard OpenAI Chat Completions. Extra fields accepted for reasoning models: `reasoning_effort`, `reasoning_summary`, `verbosity` (all optional).
+- **Reasoning strength** (`reasoning_effort`): official CLI setting documented at `codebuddy.cn/docs/cli/settings`. Levels: `low` / `medium` / `high` / `xhigh`. Leaving it unset applies the product default (or `auto` in the `/config` panel clears the setting). Related CLI settings: `alwaysThinkingEnabled` (bool, force thinking mode) and env `MAX_THINKING_TOKENS` (extended-thinking budget). The gateway passes `reasoning_effort` through **unvalidated**, so any of these values work; `xhigh` is valid even though `AGENTS.md`'s original record only listed `reasoning_effort` as an opaque passthrough. Default: the gateway injects `DEFAULT_REASONING_EFFORT` (default `high`) into the Chat body when the client omits `reasoning_effort` — see `ensureReasoningEffort()` in `src/config.ts`.
 - **Response**: standard OpenAI SSE (`object: chat.completion.chunk`, ends with `data: [DONE]`). The delta has one non-standard field: **`reasoning_content`** (the model's thinking tokens, separate from `content`).
 
 ### Hard constraints
@@ -80,6 +83,8 @@ China-edition CodeBuddy exposes **only domestic models** (GLM, DeepSeek, Kimi, M
 - **Anthropic tool_use ↔ OpenAI tool_calls**: handled in `src/translate/anthropic.ts`. Anthropic `tool_result` content blocks become OpenAI `role:tool` messages; OpenAI `tool_calls` deltas become Anthropic `tool_use` content blocks with `input_json_delta`. Block index allocation in `AnthropicStreamEncoder` is dynamic (thinking → text → tool:N).
 - **`reasoning_content` → Anthropic `thinking` blocks**: emitted as `{type:"thinking"}` content blocks with `thinking_delta`. Clients that don't support thinking ignore unknown block types.
 - **stop_reason mapping**: `stop→end_turn`, `length→max_tokens`, `tool_calls/function_call→tool_use`.
+- **Responses reasoning_effort**: `responsesRequestToChat()` explicitly passes `reasoning_effort` through to the Chat body (`responses.ts:39`). The gateway injects the `DEFAULT_REASONING_EFFORT` default when the client omits it (like the other routes), and a client-sent value is never overridden. `temperature/top_p/stop/seed/*_penalty/response_format` are also passed through; other Responses fields (`store`, `previous_response_id`, etc.) are dropped.
+- **Anthropic path can't send a client reasoning_effort**: the Anthropic protocol has no `reasoning_effort` field, so `/v1/messages` requests can't set it per-request — but `messages.ts` still runs `ensureReasoningEffort()` on the converted Chat body, so the gateway default (`DEFAULT_REASONING_EFFORT`) applies. Per-request control is only available on `chat/completions` and `responses`.
 
 ## Conventions
 
@@ -100,6 +105,9 @@ curl -s localhost:8787/v1/chat/completions -H "Authorization: Bearer $GW_KEY" -H
 # Anthropic non-stream
 curl -s localhost:8787/v1/messages -H "x-api-key: $GW_KEY" -H "Content-Type: application/json" \
   -d '{"model":"deepseek-v4-flash","max_tokens":10,"messages":[{"role":"user","content":"say OK"}]}'
+# OpenAI Responses non-stream
+curl -s localhost:8787/v1/responses -H "Authorization: Bearer $GW_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-flash","stream":false,"max_output_tokens":10,"input":"say OK"}'
 # Function calling
 curl -s localhost:8787/v1/chat/completions -H "Authorization: Bearer $GW_KEY" -H "Content-Type: application/json" \
   -d '{"model":"glm-5.1","stream":false,"max_tokens":200,"messages":[{"role":"user","content":"查上海天气"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}' | jq '.choices[0].message.tool_calls'
@@ -111,5 +119,6 @@ Expected: a content string, and a `tool_calls` array with `get_weather({city:"�
 
 - Touching `upstream.ts` headers or endpoint → re-verify with `tools/capture.sh` if unsure the server still accepts it.
 - Touching `translate/anthropic.ts` → test BOTH stream and non-stream, AND a tool_use round trip (both directions) with **parallel tool calls** (multiple tool_result in one message). The state machine is the most regression-prone file.
+- Touching `translate/responses.ts` / `routes/responses.ts` → test BOTH stream and non-stream, AND a tool-call round trip (function call + function_call_output input). `ResponsesStreamConverter` mirrors the Anthropic state machine; `getNonStreamResponse()` must match what `feed()+finish()` would emit.
 - Models → fully dynamic, no config: `/v1/models` fetches `/v3/config` (cached 60s). New upstream models appear automatically within a minute. There is no static list and no env override by design ("没有就是没有"). Note: the gateway passes `model` through to upstream **unvalidated** — `/v1/models` is display-only, so any id works at inference time regardless of the list.
 - Adding a route → register in `src/index.ts` and decide whether it's behind the auth middleware (default: yes; only `/`, `/health`, `/v1/models` are public).

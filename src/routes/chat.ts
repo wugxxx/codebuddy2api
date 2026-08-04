@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { log } from "../config";
+import { log, ensureReasoningEffort } from "../config";
 import { acquireAndForward, iterateChunks } from "../relay";
 import { aggregateChunks, encodeChunk, DONE_FRAME } from "../sse";
 import { MODERATION_ERROR } from "../moderation";
@@ -21,6 +21,8 @@ export function chatRoute(pool: KeyPool) {
     const sessionKey =
       c.req.header("x-codebuddy2api-session") ||
       (typeof body.user === "string" ? body.user : undefined);
+
+    ensureReasoningEffort(body);
 
     const { acquired, error } = await acquireAndForward(body, pool, sessionKey);
     if (!acquired) {

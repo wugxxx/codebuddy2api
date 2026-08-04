@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { log } from "../config";
+import { log, ensureReasoningEffort } from "../config";
 import { acquireAndForward, iterateChunks } from "../relay";
 import { responsesRequestToChat, ResponsesStreamConverter } from "../translate/responses";
 import { MODERATION_ERROR } from "../moderation";
@@ -29,6 +29,7 @@ export function responsesRoute(pool: KeyPool) {
     if (!chatBody.model) chatBody.model = "auto";
     chatBody.stream = true;
     if (!chatBody.stream_options) chatBody.stream_options = { include_usage: true };
+    ensureReasoningEffort(chatBody);
 
     const clientStream = body.stream !== false;
     const model = (chatBody.model as string) ?? "auto";
