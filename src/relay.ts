@@ -1,12 +1,31 @@
 import { log } from "./config";
 import { KeyPool, type KeyState } from "./pool";
 import { forwardChat, readError, type UpstreamResult } from "./upstream";
-import { SseLineBuffer, parseChunk, type ChatChunk } from "./sse";
+import { SseLineBuffer, parseChunk, DONE, type ChatChunk } from "./sse";
 import { desensitizeBody } from "./desensitize";
 import { hasModerationText } from "./moderation";
 
 const RETRYABLE = new Set([0, 401, 403, 408, 425, 429, 500, 502, 503, 504]);
 const MAX_SWITCHES = 4;
+
+/** 上游安全策略/渠道风控的 400（code 11128 "Illegal API invocation from an unapproved channel"）。
+ *  displayMsg 明确提示 "blocked by security policy. Please retry"，属于可重试拦截；
+ *  识别到即参与 failover 切 key 重试（按 429 语义冷却），其它 400 不重试。 */
+function isAntiAbuse400(status: number, errBody: string): boolean {
+  if (status !== 400) return false;
+  return errBody.includes('"code":11128') || errBody.includes("Illegal API invocation") || errBody.includes("unapproved channel");
+}
+
+/** 请求特征摘要，写入失败日志便于对账定位（不含消息内容） */
+function requestProfile(body: Record<string, unknown>): Record<string, unknown> {
+  return {
+    model: body.model ?? null,
+    stream: body.stream !== false,
+    tools: Array.isArray(body.tools) ? body.tools.length : 0,
+    responseFormat: body.response_format !== undefined,
+    reasoningEffort: body.reasoning_effort ?? null,
+  };
+}
 
 export interface AcquiredStream {
   state: KeyState;
@@ -52,11 +71,19 @@ export async function acquireAndForward(
     pool.release(state);
     const status = result.status;
     const errBody = result.body ? await readError(result) : "";
-    pool.markFailed(state, status);
+    const antiAbuse = isAntiAbuse400(status, errBody);
+    // 风控类 400 视同限流（冷却 60s），普通 400 只按状态码处理
+    pool.markFailed(state, antiAbuse ? 429 : status);
     lastErr = { status, body: errBody };
-    log("warn", `key ${state.id} 失败，尝试 failover`, { status, switches, upstream: errBody.slice(0, 200) });
+    log("warn", `key ${state.id} 失败，尝试 failover`, {
+      status,
+      switches,
+      antiAbuse,
+      upstream: errBody.slice(0, 200),
+      req: requestProfile(desensitized),
+    });
 
-    if (!RETRYABLE.has(status)) break;
+    if (!RETRYABLE.has(status) && !antiAbuse) break;
     switches++;
   }
   return { acquired: null, error: lastErr };
@@ -77,8 +104,8 @@ function noKeyMsg(pool: KeyPool): string {
  *
  *  命中条件（避免误报正常回复、避免漏报拆分包）：
  *  - 扫描窗口（SCAN_WINDOW_BYTES）内出现 finish_reason=content_filter —— 立即命中；
- *  - 或窗口内累积文本命中拦截特征 且 流在窗口内结束（[DONE] 后读到 EOF）。
- *  拦截文案会被上游作为一个完整短消息发出并立即收流，符合"特征+窗口内结束"；
+ *  - 或窗口内累积文本命中拦截特征 且 流在窗口内结束。
+ *  流结束以 [DONE] 帧或 EOF 为准——SSE 长连接可能 [DONE] 后不关闭连接，绝不能等 EOF。
  *  正常长回复即使前段恰好含特征短语，也不会在流结束前被误判。
  *  窗口超限仍未结束时放弃检测（漏报，但不会误杀正常回复）。
  *  旁路流 r1 读取完后 cancel，避免 tee 分支把剩余数据全部缓冲进内存。 */
@@ -93,12 +120,16 @@ export async function detectModeration(
   const lineBuf = new SseLineBuffer();
   let buf = "";
   let hit = false;
+  let streamEnded = false;
   let scanned = 0;
+  const checkText = () => {
+    if (!hit && hasModerationText(buf)) hit = true;
+  };
   try {
     while (!hit) {
       const { value, done } = await reader.read();
       if (done) {
-        if (!hit && hasModerationText(buf)) hit = true;
+        checkText();
         break;
       }
       if (value) {
@@ -106,6 +137,11 @@ export async function detectModeration(
         const text = dec.decode(value, { stream: true });
         buf += text;
         for (const data of lineBuf.feed(text)) {
+          if (data === DONE) {
+            streamEnded = true;
+            checkText();
+            break;
+          }
           const ch = parseChunk(data);
           if (!ch) continue;
           if (ch.choices?.[0]?.finish_reason === "content_filter") {
@@ -114,40 +150,60 @@ export async function detectModeration(
           }
         }
       }
+      if (hit || streamEnded) break;
       if (scanned >= SCAN_WINDOW_BYTES) break;
     }
   } catch {
     /* ignore */
   } finally {
-    await reader.cancel().catch(() => {});
+    // 注意：tee 分支的 cancel 在源流未关闭时可能永不 resolve（undici 行为），
+    // 这里 fire-and-forget，绝不能让检测结果等 cancel。
+    void reader.cancel().catch(() => {});
   }
   return [hit, r2];
 }
 
-/** 取消不再需要消费的上游流（如审核命中后直接丢弃），尽快释放连接与额度 */
+/** 取消不再需要消费的上游流（如审核命中后直接丢弃），尽快释放连接与额度。
+ *  tee 分支的 cancel 可能永不 resolve，fire-and-forget，不阻塞调用方。 */
 export async function discardBody(body: ReadableStream<Uint8Array> | null): Promise<void> {
   if (!body) return;
-  try {
-    await body.cancel();
-  } catch {
-    /* ignore */
-  }
+  void body.cancel().catch(() => {});
 }
 
 /** 迭代上游 SSE 流，逐条 yield 解析后的 ChatChunk（跳过 [DONE] 与坏行）。
- *  上游保证流式，所以这里只处理 SSE。 */
+ *  上游保证流式，所以这里只处理 SSE。
+ *  以 [DONE] 帧为流结束信号：SSE 长连接可能 [DONE] 后不关闭连接，
+ *  必须显式识别 DONE 并取消上游 body，否则依赖 EOF 会永久挂起。 */
 export async function* iterateChunks(body: ReadableStream<Uint8Array> | null): AsyncGenerator<ChatChunk> {
   if (!body) return;
   const dec = new TextDecoder();
   const lineBuf = new SseLineBuffer();
-  for await (const raw of body) {
-    for (const data of lineBuf.feed(dec.decode(raw, { stream: true }))) {
-      const ch = parseChunk(data);
-      if (ch) yield ch;
+  let ended = false;
+  try {
+    for await (const raw of body) {
+      for (const data of lineBuf.feed(dec.decode(raw, { stream: true }))) {
+        if (data === DONE) {
+          ended = true;
+          break;
+        }
+        const ch = parseChunk(data);
+        if (ch) yield ch;
+      }
+      if (ended) break;
     }
-  }
-  for (const data of lineBuf.tail()) {
-    const ch = parseChunk(data);
-    if (ch) yield ch;
+    if (!ended) {
+      for (const data of lineBuf.tail()) {
+        if (data === DONE) {
+          ended = true;
+          break;
+        }
+        const ch = parseChunk(data);
+        if (ch) yield ch;
+      }
+    }
+  } finally {
+    // 上游可能保持 keep-alive 连接不关闭，[DONE] 即响应结束，主动 cancel 释放连接。
+    // 不 await：cancel 内部不确定性高，不能让迭代器等它。
+    if (ended) void body.cancel().catch(() => {});
   }
 }

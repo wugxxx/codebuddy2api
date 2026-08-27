@@ -16,6 +16,30 @@ function streamOfParts(parts: string[]): ReadableStream<Uint8Array> {
   });
 }
 
+/** 模拟上游 SSE keep-alive：推入数据后【不关闭连接】，流结束只能靠 [DONE] 帧识别 */
+function hangStream(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode(text));
+    },
+  });
+}
+
+/** 带超时的断言，防止回归把测试本身挂死（定时器保持 ref，挂起时表现为 fail） */
+async function withTimeout<T>(p: Promise<T>, ms = 2000, label = "operation"): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<T>((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`${label} hung (>${ms}ms)`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 describe("detectModeration", () => {
   it("拦截文案拆在多个 chunk 内且流在窗口内结束 → 命中", async () => {
     const text =
@@ -55,18 +79,47 @@ describe("detectModeration", () => {
     const [hit] = await detectModeration(streamOf(text));
     assert.equal(hit, false);
   });
+
+  it("[DONE] 后连接保持（keep-alive 不关）也不挂死", async () => {
+    const text = sseFrame(chunk("a", { content: "系统检测到您当前输入的信息存在敏感内容" })) + "data: [DONE]\n\n";
+    const [hit, r2] = await withTimeout(detectModeration(hangStream(text)), 2000, "detectModeration");
+    assert.equal(hit, true);
+    // r2 仍可从头消费
+    const reader = r2.getReader();
+    const { value } = await reader.read();
+    assert.ok(value && value.byteLength > 0);
+    await discardBody(r2);
+  });
 });
 
 describe("iterateChunks", () => {
-  it("解析 SSE 为 chunk，跳过 [DONE] 与坏行", async () => {
+  it("解析 SSE 为 chunk，跳过坏行，[DONE] 结束", async () => {
     const text =
       sseFrame(chunk("c1", { content: "a" })) +
       "data: not-json\n\n" +
-      "data: [DONE]\n\n" +
-      sseFrame({ id: "c2", choices: [{ index: 0, delta: { content: "b" }, finish_reason: null }] });
+      sseFrame({ id: "c2", choices: [{ index: 0, delta: { content: "b" }, finish_reason: null }] }) +
+      "data: [DONE]\n\n";
     const ids: string[] = [];
     for await (const c of iterateChunks(streamOf(text))) ids.push(c.id);
     assert.deepEqual(ids, ["c1", "c2"]);
+  });
+
+  it("[DONE] 后连接保持也能正常结束（不依赖 EOF）", async () => {
+    const text =
+      sseFrame(chunk("c1", { content: "走" })) +
+      sseFrame(chunk("c2", { content: "起" })) +
+      "data: [DONE]\n\n";
+    const out: string[] = [];
+    await withTimeout(
+      (async () => {
+        for await (const c of iterateChunks(hangStream(text))) {
+          out.push(c.choices?.[0]?.delta?.content ?? "");
+        }
+      })(),
+      2000,
+      "iterateChunks",
+    );
+    assert.deepEqual(out, ["走", "起"]);
   });
 });
 
@@ -151,6 +204,43 @@ describe("acquireAndForward", () => {
     assert.equal(pool.states[0].inflight, 0);
     assert.equal(pool.states[1].inflight, 0);
     assert.ok(pool.states[0].cooldownUntil > Date.now());
+  });
+
+  it("风控类 400（code 11128）参与 failover，首 key 按限流冷却", async () => {
+    const pool = new KeyPool(["ck_a", "ck_b"]);
+    const antiAbuse = JSON.stringify({
+      code: 11128,
+      msg: "Illegal API invocation from an unapproved channel",
+      displayMsg: { en: "The request was blocked by security policy. Please retry later" },
+    });
+    const ok = chatStreamText("fine");
+    const handler = (() => {
+      let n = 0;
+      return () => {
+        n++;
+        return n === 1 ? new Response(antiAbuse, { status: 400 }) : sseResponse([ok], 200);
+      };
+    })();
+    globalThis.fetch = (async () => handler()) as typeof fetch;
+    const { acquired, error } = await acquireAndForward({ model: "m", messages: [] }, pool, undefined);
+    assert.equal(error, null);
+    assert.equal(acquired!.state.id, pool.states[1].id);
+    assert.ok(pool.states[0].cooldownUntil > Date.now() + 50_000); // 风控按 429 语义冷却 60s
+    pool.release(acquired!.state);
+  });
+
+  it("普通 400（model not found）不参与 failover，立即失败", async () => {
+    const pool = new KeyPool(["ck_a", "ck_b"]);
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response('{"error":{"message":"model not found"}}', { status: 400 });
+    }) as typeof fetch;
+    const { acquired, error } = await acquireAndForward({ model: "m", messages: [] }, pool, undefined);
+    assert.equal(acquired, null);
+    assert.equal(error!.status, 400);
+    assert.equal(fetchCalls, 1);
+    assert.equal(pool.states[1].inflight, 0);
   });
 
   it("审核命中：返回 moderation 标记，body 可被 discardBody 取消", async () => {

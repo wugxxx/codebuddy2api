@@ -15,7 +15,8 @@ export interface ChatChunk {
   usage: Record<string, number> | null;
 }
 
-const DONE = "[DONE]";
+/** SSE 结束帧。上游流式响应以该帧结束，但连接（EOF）不一定随之关闭——消费方必须以它为准 */
+export const DONE = "[DONE]";
 
 /** 把一段 SSE 文本切成 [data-json 行]。处理跨 chunk 的边界。 */
 export class SseLineBuffer {
