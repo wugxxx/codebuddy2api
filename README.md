@@ -53,7 +53,8 @@ kimi-k2.6 · kimi-k2.5 · minimax-m3-play · minimax-m2.7 · hy3-preview-agent �
 - **负载均衡**：每次请求选 inflight 最少的 key
 - **粘性会话**：同一会话（`x-codebuddy2api-session` 头或 `user` 字段）1 小时内复用同一 key
 - **failover**：上游 401/403 永久摘除该 key；429 冷却 60s；5xx 冷却 10s，并自动切换到下一个 key 重试（出流前）
-- **并发控制**：每 key 默认最多 4 并发（`MAX_CONCURRENCY_PER_KEY`）
+- **并发控制**：每 key 默认最多 4 并发（`MAX_CONCURRENCY_PER_KEY`），额度在**流式响应结束**后才释放
+- **优雅退出**：收到 SIGTERM/SIGINT 后停止接收新请求（503），等待在途流结束，30s 超时强制退出
 
 ## 配置项（`.env`）
 
@@ -62,12 +63,22 @@ kimi-k2.6 · kimi-k2.5 · minimax-m3-play · minimax-m2.7 · hy3-preview-agent �
 | `PORT` | 监听端口 | 8787 |
 | `GATEWAY_API_KEYS` | 网关自身的访问 key，逗号分隔 | — |
 | `CODEBUDDY_API_KEYS` | CodeBuddy 上游 key 池，逗号分隔 | — |
-| `CODEBUDDY_INTERNET_ENVIRONMENT` | `internal`=中国版，留空=海外版 | internal |
 | `CODEBUDDY_ENDPOINT` | 上游端点 | https://copilot.tencent.com |
-| `MAX_CONCURRENCY_PER_KEY` | 每 key 并发上限 | 4 |
+| `MAX_CONCURRENCY_PER_KEY` | 每 key 并发上限（含流式期间） | 4 |
+| `UPSTREAM_TIMEOUT_MS` | 上游请求超时（毫秒） | 300000 |
 | `LOG_LEVEL` | debug/info/warn/error | info |
 | `DESENSITIZE` | 敏感词脱敏：`on`(默认) 对 system/harness 消息自动插入零宽空格绕过上游审核，`off` 关闭 | on |
 | `DESENSITIZE_TOOLS` | 是否对工具描述也脱敏：`on` 开启，`off`(默认) 不处理 | off |
+| `DEFAULT_REASONING_EFFORT` | 默认思考强度 `low`/`medium`/`high`/`xhigh`；留空则不注入 | high |
+
+> `CODEBUDDY_INTERNET_ENVIRONMENT` 已弃用（不再读取），端点切换只认 `CODEBUDDY_ENDPOINT`。
+
+## 开发与测试
+
+```bash
+npm run typecheck   # TypeScript 类型检查（改动后必须通过）
+npm test            # node:test 单元/路由测试
+```
 
 ## 敏感内容拦截说明
 

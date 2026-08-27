@@ -35,6 +35,13 @@ export class KeyPool {
   acquire(sessionKey?: string): KeyState | null {
     const now = Date.now();
 
+    // 粘性会话表惰性清理：超过阈值时顺带扫掉过期绑定，避免长期运行缓慢增长
+    if (sessionBind.size > 512) {
+      for (const [k, v] of sessionBind) {
+        if (v.expires <= now) sessionBind.delete(k);
+      }
+    }
+
     // 1) 粘性会话：同会话尽量复用同一 key
     if (sessionKey) {
       const bound = sessionBind.get(sessionKey);

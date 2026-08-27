@@ -26,9 +26,12 @@ export function isModerationChunk(chunk: ChatChunk): boolean {
   return hasModerationText(`${d.content ?? ""}${d.reasoning_content ?? ""}`);
 }
 
-export const MODERATION_ERROR = JSON.stringify({
-  error: {
-    message: "Upstream moderation: the request was flagged as sensitive content by the upstream provider.",
-    type: "content_filter",
-  },
-});
+/** 按客户端协议返回审核拦截的错误体：OpenAI 形状 {error:{type:"content_filter",...}}；
+ *  Anthropic 协议没有 content_filter 类型，用合法的 api_error 类型包装。 */
+export function moderationJson(protocol: "openai" | "anthropic"): Record<string, unknown> {
+  const message = "Upstream moderation: the request was flagged as sensitive content by the upstream provider.";
+  if (protocol === "anthropic") {
+    return { type: "error", error: { type: "api_error", message } };
+  }
+  return { error: { message, type: "content_filter" } };
+}

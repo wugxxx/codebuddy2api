@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.log
+/tmp/
+.agents/
+skills-lock.json
+.git/
+src/**/*.test.ts
+src/testutils.ts

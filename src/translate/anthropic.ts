@@ -37,7 +37,8 @@ export function anthropicRequestToOpenAI(req: Record<string, unknown>): Record<s
       out.tool_choice = { type: "function", function: { name: tc.name } };
   }
 
-  out.max_tokens = req.max_tokens ?? 4096;
+  // Anthropic 协议中 max_tokens 为必填；缺失时由路由返回 400，这里不做静默兜底
+  if (req.max_tokens !== undefined) out.max_tokens = req.max_tokens;
   if (req.temperature !== undefined) out.temperature = req.temperature;
   if (req.top_p !== undefined) out.top_p = req.top_p;
   if (Array.isArray(req.stop_sequences) && req.stop_sequences.length) out.stop = req.stop_sequences;
@@ -45,13 +46,17 @@ export function anthropicRequestToOpenAI(req: Record<string, unknown>): Record<s
   return out;
 }
 
+/** 内容块数组 → OpenAI 纯文本。text 与 thinking 块都保留（OpenAI 无 thinking 块，
+ *  但丢弃会产生上下文的静默丢失，拼入正文是损失最小的表示）。 */
 function blockToOpenAiText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    return (content as Array<Record<string, unknown>>)
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join("\n");
+    const parts: string[] = [];
+    for (const b of content as Array<Record<string, unknown>>) {
+      if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+      else if (b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
+    }
+    return parts.join("\n");
   }
   return "";
 }
@@ -171,7 +176,7 @@ export class AnthropicStreamEncoder {
     const d = choice.delta ?? {};
 
     if (d.reasoning_content) {
-      out += this.openBlock("thinking", undefined);
+      out += this.openBlock("thinking", "thinking");
       out += this.frame("content_block_delta", {
         type: "content_block_delta",
         index: this.blocks.get("thinking")!.anthropicIndex,
@@ -179,7 +184,7 @@ export class AnthropicStreamEncoder {
       });
     }
     if (d.content) {
-      out += this.openBlock("text", undefined);
+      out += this.openBlock("text", "text");
       out += this.frame("content_block_delta", {
         type: "content_block_delta",
         index: this.blocks.get("text")!.anthropicIndex,
@@ -188,15 +193,13 @@ export class AnthropicStreamEncoder {
     }
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
+        // 存储 key 用 OpenAI 的 tool_call index（跨 delta 稳定），与 tc.id 解耦
         const key = "tool:" + tc.index;
         const isNew = !this.blocks.has(key);
         if (isNew) {
-          out += this.openBlock("tool", tc.id, tc.function?.name);
+          out += this.openBlock("tool", key, tc.id, tc.function?.name);
         }
         const blk = this.blocks.get(key)!;
-        if (tc.function?.name && !blk.toolId) {
-          // 工具名在 start 时已用；若 start 时未知，这里补发（罕见）
-        }
         if (tc.function?.arguments) {
           out += this.frame("content_block_delta", {
             type: "content_block_delta",
@@ -209,8 +212,7 @@ export class AnthropicStreamEncoder {
     return out;
   }
 
-  private openBlock(type: BlockType, toolId: string | undefined, toolName?: string): string {
-    const key = type === "tool" ? `tool:${toolId}` : type;
+  private openBlock(type: BlockType, key: string, toolId?: string, toolName?: string): string {
     if (this.blocks.has(key)) return "";
     const idx = this.nextIndex++;
     const contentBlock: Record<string, unknown> = { type };

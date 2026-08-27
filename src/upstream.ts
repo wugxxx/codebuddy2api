@@ -34,15 +34,24 @@ function buildHeaders(key: string): Headers {
 }
 
 /** 转发 chat/completions 请求。强制 stream:true（上游不支持非流式）。
- *  返回原始 fetch Response，调用方负责消费 body。 */
-export async function forwardChat(body: Record<string, unknown>, key: string): Promise<UpstreamResult> {
+ *  返回原始 fetch Response，调用方负责消费 body。
+ *  传入的外部 AbortController 在请求阶段超时（UPSTREAM_TIMEOUT_MS）与客户端中止时都会触发；
+ *  fetch 拿到响应头后超时计时器即清除，此后仅外部 controller 可中断 body 流。 */
+export async function forwardChat(
+  body: Record<string, unknown>,
+  key: string,
+  externalCtrl?: AbortController,
+): Promise<UpstreamResult> {
   const url = config.endpoint + UPSTREAM_PATH;
   // 上游强制流式，这里覆盖
   const payload = { ...body, stream: true };
 
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 5 * 60_000); // 上游推理可能较慢
+  const ctrl = externalCtrl ?? new AbortController();
+  const t = setTimeout(() => ctrl.abort(), config.upstreamTimeoutMs);
   try {
+    if (ctrl.signal.aborted) {
+      return { ok: false, status: 0, body: null, headers: new Headers() };
+    }
     const resp = await fetch(url, {
       method: "POST",
       headers: buildHeaders(key),
@@ -56,7 +65,7 @@ export async function forwardChat(body: Record<string, unknown>, key: string): P
       headers: resp.headers,
     };
   } catch (e) {
-    log("error", "上游请求异常", { msg: (e as Error).message });
+    log(ctrl.signal.aborted ? "debug" : "error", "上游请求异常", { msg: (e as Error).message });
     return { ok: false, status: 0, body: null, headers: new Headers() };
   } finally {
     clearTimeout(t);
@@ -120,16 +129,21 @@ export function getCachedModels(): ModelInfo[] {
   return cachedModels;
 }
 
-/** 超过 TTL 则重新拉取；拉取失败不清空已有缓存（"没有就是没有"仅在首次/彻底失败时为空）。 */
-export async function refreshModels(key: string): Promise<ModelInfo[]> {
+/** 超过 TTL 则重新拉取；拉取失败不清空已有缓存（"没有就是没有"仅在首次/彻底失败时为空）。
+ *  依次尝试池中的 key，取第一个能成功返回目录的。 */
+export async function refreshModels(keys: string[]): Promise<ModelInfo[]> {
   if (Date.now() - cachedAt < MODEL_TTL_MS) return cachedModels;
-  const list = await fetchModelCatalog(key);
-  if (list && list.length) {
-    cachedModels = list;
-    cachedAt = Date.now();
-    log("info", `模型目录已同步：${list.length} 个`);
-  } else if (cachedAt === 0) {
-    log("warn", "模型目录为空（上游未返回）");
+  for (const key of keys) {
+    const list = await fetchModelCatalog(key);
+    if (list && list.length) {
+      cachedModels = list;
+      cachedAt = Date.now();
+      log("info", `模型目录已同步：${list.length} 个`);
+      break;
+    }
+  }
+  if (cachedAt === 0) {
+    log("warn", "模型目录为空（所有 key 均未返回）");
   }
   return cachedModels;
 }

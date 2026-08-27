@@ -30,9 +30,12 @@ export const config = {
   port: Number(process.env.PORT ?? 8787),
   gatewayKeys: new Set(split(process.env.GATEWAY_API_KEYS)),
   upstreamKeys: split(process.env.CODEBUDDY_API_KEYS),
-  internetEnv: process.env.CODEBUDDY_INTERNET_ENVIRONMENT ?? "internal",
   endpoint: (process.env.CODEBUDDY_ENDPOINT ?? "https://copilot.tencent.com").replace(/\/$/, ""),
   maxConcurrencyPerKey: Number(process.env.MAX_CONCURRENCY_PER_KEY ?? 4),
+  upstreamTimeoutMs: (() => {
+    const n = Number(process.env.UPSTREAM_TIMEOUT_MS);
+    return Number.isFinite(n) && n > 0 ? n : 300_000;
+  })(),
   logLevel: (process.env.LOG_LEVEL ?? "info") as LogLevel,
   desensitize: (process.env.DESENSITIZE ?? "on").toLowerCase() !== "off",
   desensitizeTools: (process.env.DESENSITIZE_TOOLS ?? "off").toLowerCase() === "on",
@@ -50,6 +53,12 @@ export function ensureReasoningEffort(body: Record<string, unknown>): void {
 
 export function shouldLog(level: LogLevel): boolean {
   return LEVELS[level] >= LEVELS[config.logLevel];
+}
+
+/** 日志只露出会话标识的末段，避免完整 user id 进日志 */
+export function sessionTail(sessionKey: string | undefined): string | undefined {
+  if (!sessionKey) return undefined;
+  return sessionKey.length > 8 ? `…${sessionKey.slice(-8)}` : sessionKey;
 }
 
 export function log(level: LogLevel, msg: string, extra?: unknown) {

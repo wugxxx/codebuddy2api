@@ -290,7 +290,9 @@ export class ResponsesStreamConverter {
     return events.join("");
   }
 
-  finish(): string {
+  /** 流结束：收尾已打开的 item 并发出 response.completed。
+   *  status 为 "failed" 时（流中断）在 response 上带 error 字段，客户端可据此判定失败而非正常完成。 */
+  finish(status: "completed" | "failed" = "completed", errorMessage?: string): string {
     const events: string[] = [];
 
     if (this.emittedContentPart) {
@@ -323,7 +325,7 @@ export class ResponsesStreamConverter {
         item: this.fcItem(tc, "completed"),
       }));
     }
-    events.push(this.evt("response.completed", { response: this.responseObj("completed") }));
+    events.push(this.evt("response.completed", { response: this.responseObj(status, errorMessage) }));
     return events.join("");
   }
 
@@ -359,7 +361,7 @@ export class ResponsesStreamConverter {
     };
   }
 
-  private responseObj(status: string): Record<string, unknown> {
+  private responseObj(status: string, errorMessage?: string): Record<string, unknown> {
     const output: unknown[] = [];
     if (this.emittedMsgItem || this.content) output.push(this.msgItem(status));
     for (const idx of Object.keys(this.toolCalls).map(Number).sort((a, b) => a - b)) {
@@ -379,7 +381,7 @@ export class ResponsesStreamConverter {
       };
     }
 
-    return {
+    const resp: Record<string, unknown> = {
       id: this.respId,
       object: "response",
       created_at: this.createdAt,
@@ -389,5 +391,9 @@ export class ResponsesStreamConverter {
       parallel_tool_calls: true,
       usage,
     };
+    if (errorMessage) {
+      resp.error = { code: "upstream_error", message: errorMessage };
+    }
+    return resp;
   }
 }

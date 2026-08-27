@@ -56,6 +56,50 @@ export function encodeChunk(obj: unknown): string {
 
 export const DONE_FRAME = "data: [DONE]\n\n";
 
+/** 非流式聚合的累计内容上限（估算字节），防止超大回复把内存吃满 */
+export const MAX_AGGREGATE_BYTES = 16 * 1024 * 1024;
+
+export class AggregateTooLargeError extends Error {
+  constructor() {
+    super("response too large for non-stream mode; retry with stream:true");
+    this.name = "AggregateTooLargeError";
+  }
+}
+
+/** 估算一个 chunk 对聚合内存的贡献（delta 文本/工具参数字节数） */
+export function estimateChunkBytes(ch: ChatChunk): number {
+  let n = 0;
+  const d = ch.choices?.[0]?.delta;
+  if (!d) return 0;
+  if (d.content) n += d.content.length;
+  if (d.reasoning_content) n += d.reasoning_content.length;
+  for (const tc of d.tool_calls ?? []) {
+    if (tc.function?.name) n += tc.function.name.length;
+    if (tc.function?.arguments) n += tc.function.arguments.length;
+  }
+  return n;
+}
+
+/** 字节级背压的透传 TransformStream：客户端消费慢时（readable 队列超过阈值）
+ *  transform 挂起等待，写端 write() 自然反压，把积压内存限制在 highWaterMark 内。 */
+export function backpressuredTransform(
+  highWaterMark = 512 * 1024,
+): TransformStream<Uint8Array, Uint8Array> {
+  return new TransformStream<Uint8Array, Uint8Array>(
+    {
+      async transform(chunk, ctrl) {
+        while (ctrl.desiredSize !== null && ctrl.desiredSize < 0) {
+          // 消费者读得太慢：等队列排空后再入队（正常路径 desiredSize>=0，零开销）
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        ctrl.enqueue(chunk);
+      },
+    },
+    undefined,
+    new ByteLengthQueuingStrategy({ highWaterMark }),
+  );
+}
+
 /** 把多个流式 chunk 聚合成一个非流式 chat.completion 对象 */
 export function aggregateChunks(chunks: ChatChunk[]): Record<string, unknown> | null {
   if (chunks.length === 0) return null;

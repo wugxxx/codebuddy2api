@@ -13,11 +13,12 @@ Single-purpose, TypeScript, no external database, no billing — built for small
 ```bash
 npm install          # install deps
 npm run typecheck    # TypeScript typecheck (tsc --noEmit) — RUN BEFORE CONSIDERING WORK DONE
+npm test             # node:test unit tests (tsx --test)
 npm start            # run the gateway (tsx src/index.ts), reads .env
 npm run dev          # run with auto-reload (tsx watch)
 ```
 
-There is no test suite and no linter. The verification gate is **`npm run typecheck` must pass**, plus a manual smoke test against a live key (see "Manual smoke test" below).
+There is no linter. The verification gate is **`npm run typecheck` and `npm test` must pass**, plus a manual smoke test against a live key (see "Manual smoke test" below).
 
 Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`. Optional: `DEFAULT_REASONING_EFFORT` (default reasoning strength, `high` by default; empty disables injection).
 
@@ -39,9 +40,9 @@ Key modules:
 |---|---|
 | `src/index.ts` | Entry, Hono app, **auth middleware** (gateway API key), mounts routes, `/health`, `/v1/models`, `/admin/pool` |
 | `src/config.ts` | Loads `.env`, exports `config` + `log()`. Auth precedence: explicit `Authorization: Bearer` → `x-api-key` header |
-| `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap |
-| `src/upstream.ts` | `forwardChat()`: POST to `/v2/chat/completions` with `X-API-Key` + `Authorization: Bearer` (same key) + CLI fingerprint headers; **forces `stream:true`** |
-| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry + desensitize + peek-first-chunk moderation detection; `iterateChunks()`: SSE → async generator of ChatChunk |
+| `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h, lazily pruned), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap — the slot is held for the **whole stream** (released by the route when the body is consumed/cancelled, not at headers) |
+| `src/upstream.ts` | `forwardChat()`: POST to `/v2/chat/completions` with `X-API-Key` + `Authorization: Bearer` (same key) + CLI fingerprint headers; **forces `stream:true`**; accepts an external AbortController (client disconnect aborts upstream); request-phase timeout `UPSTREAM_TIMEOUT_MS` |
+| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry (stops immediately when the external controller aborted) + desensitize + bounded 4KB peek moderation detection (finish_reason=content_filter, or pattern + stream ended inside window). On success the route owns the key slot and must `pool.release()`; `iterateChunks()`: SSE → async generator of ChatChunk; `discardBody()`: cancel a body the route won't consume |
 | `src/sse.ts` | `SseLineBuffer` / `parseChunk` / `encodeChunk` / `aggregateChunks` (stream→non-stream) |
 | `src/routes/chat.ts` | `POST /v1/chat/completions` — OpenAI passthrough (stream) or aggregation (non-stream) |
 | `src/routes/messages.ts` | `POST /v1/messages` — Anthropic: translate request → upstream stream → translate SSE to Anthropic events |
@@ -50,7 +51,7 @@ Key modules:
 | `src/translate/responses.ts` | `responsesRequestToChat()` (Responses → Chat body, incl. `reasoning_effort` passthrough), `ResponsesStreamConverter` (Chat SSE → Responses events, non-stream response via `getNonStreamResponse()`). Ported from `responses_adapter.py` |
 | `src/models.ts` | `ModelInfo` type only — no static list. The catalog is fetched live from `/v3/config` at runtime |
 | `src/desensitize.ts` | `desensitizeBody()`: U+200B zero-width space insertion into security terms in system/harness messages to bypass upstream content moderation. Controlled by `DESENSITIZE` env |
-| `src/moderation.ts` | `isModerationChunk()`: detects upstream content-filter responses (敏感内容 / finish_reason=content_filter) |
+| `src/moderation.ts` | `isModerationChunk()` / `hasModerationText()`: detects upstream content-filter responses (敏感内容 / finish_reason=content_filter); `moderationJson()`: per-protocol (OpenAI/Anthropic) moderation error body |
 
 Tooling: `tools/capture.sh` + `tools/redact_dump.py` — mitmproxy capture that produced the protocol spec below (redacts keys).
 
@@ -60,7 +61,7 @@ This is hard-won from reverse-engineering the CodeBuddy CLI (`@tencent-ai/codebu
 
 ### Upstream protocol (实测确认)
 
-- **Endpoint**: `POST https://copilot.tencent.com/v2/chat/completions` (China edition `internal`). Overseas edition endpoint differs (`https://www.codebuddy.ai`); set via `CODEBUDDY_ENDPOINT` + leave `CODEBUDDY_INTERNET_ENVIRONMENT` unset.
+- **Endpoint**: `POST https://copilot.tencent.com/v2/chat/completions` (China edition `internal`). Overseas edition endpoint differs (`https://www.codebuddy.ai`); set via `CODEBUDDY_ENDPOINT`. The old `CODEBUDDY_INTERNET_ENVIRONMENT` env is gone — it was never read by any request code.
 - **Auth**: two headers, **same value**: `X-API-Key: <key>` AND `Authorization: Bearer <key>`.
 - **Request body**: standard OpenAI Chat Completions. Extra fields accepted for reasoning models: `reasoning_effort`, `reasoning_summary`, `verbosity` (all optional).
 - **Reasoning strength** (`reasoning_effort`): official CLI setting documented at `codebuddy.cn/docs/cli/settings`. Levels: `low` / `medium` / `high` / `xhigh`. Leaving it unset applies the product default (or `auto` in the `/config` panel clears the setting). Related CLI settings: `alwaysThinkingEnabled` (bool, force thinking mode) and env `MAX_THINKING_TOKENS` (extended-thinking budget). The gateway passes `reasoning_effort` through **unvalidated**, so any of these values work; `xhigh` is valid even though `AGENTS.md`'s original record only listed `reasoning_effort` as an opaque passthrough. Default: the gateway injects `DEFAULT_REASONING_EFFORT` (default `high`) into the Chat body when the client omits `reasoning_effort` — see `ensureReasoningEffort()` in `src/config.ts`.
