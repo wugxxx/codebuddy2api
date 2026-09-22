@@ -16,11 +16,19 @@ npm run typecheck    # TypeScript typecheck (tsc --noEmit) — RUN BEFORE CONSID
 npm test             # node:test unit tests (tsx --test)
 npm start            # run the gateway (tsx src/index.ts), reads .env
 npm run dev          # run with auto-reload (tsx watch)
+# Run a single test file (npm test runs all *.test.ts via globs):
+npx tsx --test src/translate/anthropic.test.ts
+# Run one test case by name:
+npx tsx --test --test-name-pattern="tool_use" src/translate/anthropic.test.ts
+
+# Docker (prod image runs tsx directly, no build step):
+docker build -t codebuddy2api .
+docker run -p 8787:8787 -e GATEWAY_API_KEYS=sk-xxx -e CODEBUDDY_API_KEYS=ck_a,ck_b codebuddy2api
 ```
 
 There is no linter. The verification gate is **`npm run typecheck` and `npm test` must pass**, plus a manual smoke test against a live key (see "Manual smoke test" below).
 
-Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`. Optional: `DEFAULT_REASONING_EFFORT` (default reasoning strength, `high` by default; empty disables injection).
+Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`. Optional: `DEFAULT_REASONING_EFFORT` (default reasoning strength, `high` by default; empty disables injection), `DESENSITIZE_TOOLS` (also desensitize tool descriptions, `off` by default), `HOST` (default `0.0.0.0`). Full table in `README.md`.
 
 ## Architecture
 
@@ -38,9 +46,9 @@ Key modules:
 
 | File | Responsibility |
 |---|---|
-| `src/index.ts` | Entry, Hono app, **auth middleware** (gateway API key), mounts routes, `/health`, `/v1/models`, `/admin/pool` |
+| `src/index.ts` | Entry, Hono app, **auth middleware** (gateway API key), mounts routes, `/health`, `/v1/models`, `/admin/pool`; graceful shutdown (SIGTERM/SIGINT → 503 for new requests, wait for in-flight streams, force-exit after 30s) |
 | `src/config.ts` | Loads `.env`, exports `config` + `log()`. Auth precedence: explicit `Authorization: Bearer` → `x-api-key` header |
-| `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h, lazily pruned), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap — the slot is held for the **whole stream** (released by the route when the body is consumed/cancelled, not at headers) |
+| `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h, lazily pruned; session key = `x-codebuddy2api-session` header, falling back to the request's `user` field), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap — the slot is held for the **whole stream** (released by the route when the body is consumed/cancelled, not at headers) |
 | `src/upstream.ts` | `forwardChat()`: POST to `/v2/chat/completions` with `X-API-Key` + `Authorization: Bearer` (same key) + CLI fingerprint headers; **forces `stream:true`**; accepts an external AbortController (client disconnect aborts upstream); request-phase timeout `UPSTREAM_TIMEOUT_MS` |
 | `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry (stops immediately when the external controller aborted) + desensitize + bounded 4KB peek moderation detection (finish_reason=content_filter, or pattern + stream ended inside window). On success the route owns the key slot and must `pool.release()`; `iterateChunks()`: SSE → async generator of ChatChunk; `discardBody()`: cancel a body the route won't consume |
 | `src/sse.ts` | `SseLineBuffer` / `parseChunk` / `encodeChunk` / `aggregateChunks` (stream→non-stream) |
@@ -52,6 +60,7 @@ Key modules:
 | `src/models.ts` | `ModelInfo` type only — no static list. The catalog is fetched live from `/v3/config` at runtime |
 | `src/desensitize.ts` | `desensitizeBody()`: U+200B zero-width space insertion into security terms in system/harness messages to bypass upstream content moderation. Controlled by `DESENSITIZE` env |
 | `src/moderation.ts` | `isModerationChunk()` / `hasModerationText()`: detects upstream content-filter responses (敏感内容 / finish_reason=content_filter); `moderationJson()`: per-protocol (OpenAI/Anthropic) moderation error body |
+| `src/testutils.ts` | Test helpers shared by all `*.test.ts`: build fake upstream SSE streams / chunks / Responses (`chatStreamText`, `sseResponse`, `parseDataLine`). Use these instead of hand-rolling SSE fixtures |
 
 Tooling: `tools/capture.sh` + `tools/redact_dump.py` — mitmproxy capture that produced the protocol spec below (redacts keys).
 
