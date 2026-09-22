@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "description": "CodeBuddy subscription → OpenAI/Anthropic compatible API gateway (key-pool relay)",
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
