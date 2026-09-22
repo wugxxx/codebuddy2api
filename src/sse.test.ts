@@ -26,6 +26,12 @@ describe("SseLineBuffer", () => {
     assert.deepEqual(buf.feed('data: {"y":2}'), []);
     assert.deepEqual(buf.feed('\ndata: [DONE]\n'), ['{"y":2}', "[DONE]"]);
   });
+
+  it("tail 提取 EOF 前没有换行的最后一行", () => {
+    const buf = new SseLineBuffer();
+    assert.deepEqual(buf.feed("data: [DONE]"), []);
+    assert.deepEqual(buf.tail(), ["[DONE]"]);
+  });
 });
 
 describe("parseChunk / encodeChunk", () => {
@@ -91,6 +97,7 @@ describe("estimateChunkBytes / 上限", () => {
       5,
     );
     assert.equal(estimateChunkBytes(chunk("c", {})), 0);
+    assert.equal(estimateChunkBytes(chunk("d", { content: "中文" })), 6);
   });
 
   it("AggregateTooLargeError 常量与错误类型", () => {

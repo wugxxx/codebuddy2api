@@ -117,6 +117,27 @@ describe("POST /v1/chat/completions", () => {
     });
     assert.equal(res.status, 400);
   });
+
+  it("合法 JSON 但顶层不是对象 → 400", async () => {
+    const pool = new KeyPool(["ck_route_a"]);
+    const res = await chatRoute(pool).request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "null",
+    });
+    assert.equal(res.status, 400);
+  });
+
+  it("上游空 200 流不会被伪装成非流式成功", async () => {
+    const pool = new KeyPool(["ck_route_a"]);
+    mockUpstream(() => new Response("", { status: 200 }));
+    const res = await chatRoute(pool).request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(BASIC_CHAT),
+    });
+    assert.equal(res.status, 502);
+  });
 });
 
 describe("POST /v1/messages", () => {
@@ -279,12 +300,12 @@ describe("POST /v1/responses", () => {
     assert.ok(text.includes('"status":"completed"'));
   });
 
-  it("流中中断：输出 status failed + error 的 response.completed", async () => {
+  it("流中中断：输出 response.failed + error", async () => {
     const pool = new KeyPool(["ck_route_a"]);
     const failing = new ReadableStream<Uint8Array>({
       start(c) {
-        c.enqueue(enc.encode(chatStreamText("部分").slice(0, 60)));
-        c.error(new Error("mid-stream broken"));
+        c.enqueue(enc.encode(sseFrame(chunk("partial", { content: "部".repeat(5000) }))));
+        setTimeout(() => c.error(new Error("mid-stream broken")), 20);
       },
     });
     globalThis.fetch = (async () => new Response(failing, { status: 200 })) as typeof fetch;
@@ -294,7 +315,7 @@ describe("POST /v1/responses", () => {
       body: JSON.stringify({ model: "m", input: "hi", stream: true }),
     });
     const text = await res.text();
-    assert.match(text, /"type":"response.completed"/);
+    assert.match(text, /"type":"response.failed"/);
     assert.ok(text.includes('"status":"failed"'));
     assert.ok(text.includes('"code":"upstream_error"'));
     assert.ok(text.includes('"message":"upstream stream interrupted"'));

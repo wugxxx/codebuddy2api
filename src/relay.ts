@@ -1,4 +1,4 @@
-import { log } from "./config";
+import { config, log } from "./config";
 import { KeyPool, type KeyState } from "./pool";
 import { forwardChat, readError, type UpstreamResult } from "./upstream";
 import { SseLineBuffer, parseChunk, DONE, type ChatChunk } from "./sse";
@@ -25,11 +25,6 @@ function requestProfile(body: Record<string, unknown>): Record<string, unknown> 
     responseFormat: body.response_format !== undefined,
     reasoningEffort: body.reasoning_effort ?? null,
   };
-}
-
-export interface AcquiredStream {
-  state: KeyState;
-  result: UpstreamResult;
 }
 
 export interface AcquiredWithModeration {
@@ -63,9 +58,21 @@ export async function acquireAndForward(
 
     const result = await forwardChat(desensitized, state.key, ctrl);
     if (result.ok && result.body) {
-      pool.markSuccess(state);
-      const [moderation, stream] = await detectModeration(result.body);
-      return { acquired: { state, result: { ...result, body: stream }, moderation }, error: null };
+      try {
+        const [moderation, stream] = await detectModeration(result.body);
+        pool.markSuccess(state);
+        return { acquired: { state, result: { ...result, body: stream }, moderation }, error: null };
+      } catch (e) {
+        pool.release(state);
+        if (ctrl?.signal.aborted) {
+          return { acquired: null, error: lastErr ?? { status: 0, body: "" } };
+        }
+        pool.markFailed(state, 504);
+        lastErr = { status: 504, body: (e as Error).message };
+        log("warn", `key ${state.id} 首帧等待失败，尝试 failover`, { msg: (e as Error).message });
+        switches++;
+        continue;
+      }
     }
 
     pool.release(state);
@@ -127,7 +134,7 @@ export async function detectModeration(
   };
   try {
     while (!hit) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readWithIdleTimeout(reader);
       if (done) {
         checkText();
         break;
@@ -153,8 +160,9 @@ export async function detectModeration(
       if (hit || streamEnded) break;
       if (scanned >= SCAN_WINDOW_BYTES) break;
     }
-  } catch {
-    /* ignore */
+  } catch (e) {
+    void r2.cancel().catch(() => {});
+    throw e;
   } finally {
     // 注意：tee 分支的 cancel 在源流未关闭时可能永不 resolve（undici 行为），
     // 这里 fire-and-forget，绝不能让检测结果等 cancel。
@@ -175,35 +183,69 @@ export async function discardBody(body: ReadableStream<Uint8Array> | null): Prom
  *  以 [DONE] 帧为流结束信号：SSE 长连接可能 [DONE] 后不关闭连接，
  *  必须显式识别 DONE 并取消上游 body，否则依赖 EOF 会永久挂起。 */
 export async function* iterateChunks(body: ReadableStream<Uint8Array> | null): AsyncGenerator<ChatChunk> {
-  if (!body) return;
+  if (!body) throw new IncompleteStreamError("upstream response has no body");
+  const reader = body.getReader();
   const dec = new TextDecoder();
   const lineBuf = new SseLineBuffer();
   let ended = false;
-  try {
-    for await (const raw of body) {
-      for (const data of lineBuf.feed(dec.decode(raw, { stream: true }))) {
-        if (data === DONE) {
-          ended = true;
-          break;
-        }
-        const ch = parseChunk(data);
-        if (ch) yield ch;
+  let parsed = 0;
+  const consume = function* (items: string[]): Generator<ChatChunk> {
+    for (const data of items) {
+      if (data === DONE) {
+        ended = true;
+        break;
       }
+      const ch = parseChunk(data);
+      if (ch) {
+        parsed++;
+        yield ch;
+      }
+    }
+  };
+  try {
+    for (;;) {
+      const { value: raw, done } = await readWithIdleTimeout(reader);
+      if (done) break;
+      if (raw) yield* consume(lineBuf.feed(dec.decode(raw, { stream: true })));
       if (ended) break;
     }
     if (!ended) {
-      for (const data of lineBuf.tail()) {
-        if (data === DONE) {
-          ended = true;
-          break;
-        }
-        const ch = parseChunk(data);
-        if (ch) yield ch;
-      }
+      yield* consume(lineBuf.feed(dec.decode()));
+      if (!ended) yield* consume(lineBuf.tail());
     }
+    if (!ended) throw new IncompleteStreamError("upstream stream ended before [DONE]");
+    if (parsed === 0) throw new IncompleteStreamError("upstream stream contained no valid chunks");
   } finally {
-    // 上游可能保持 keep-alive 连接不关闭，[DONE] 即响应结束，主动 cancel 释放连接。
-    // 不 await：cancel 内部不确定性高，不能让迭代器等它。
-    if (ended) void body.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
+  }
+}
+
+export class IncompleteStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IncompleteStreamError";
+  }
+}
+
+export class StreamIdleTimeoutError extends Error {
+  constructor() {
+    super(`upstream stream idle for more than ${config.streamIdleTimeoutMs}ms`);
+    this.name = "StreamIdleTimeoutError";
+  }
+}
+
+async function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new StreamIdleTimeoutError()), config.streamIdleTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }

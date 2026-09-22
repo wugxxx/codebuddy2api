@@ -3,9 +3,10 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { log, ensureReasoningEffort, sessionTail } from "../config";
 import { acquireAndForward, iterateChunks, discardBody } from "../relay";
 import { responsesRequestToChat, ResponsesStreamConverter } from "../translate/responses";
-import { estimateChunkBytes, MAX_AGGREGATE_BYTES, AggregateTooLargeError, backpressuredTransform, type ChatChunk } from "../sse";
+import { estimateChunkBytes, MAX_AGGREGATE_BYTES, AggregateTooLargeError, backpressuredTransform } from "../sse";
 import { moderationJson } from "../moderation";
 import type { KeyPool } from "../pool";
+import { clientAbortController, isRecord, setSseHeaders } from "./common";
 
 export function responsesRoute(pool: KeyPool) {
   const app = new Hono();
@@ -13,9 +14,17 @@ export function responsesRoute(pool: KeyPool) {
   app.post("/v1/responses", async (c) => {
     let body: Record<string, unknown>;
     try {
-      body = await c.req.json();
+      const parsed: unknown = await c.req.json();
+      if (!isRecord(parsed)) throw new TypeError("body must be an object");
+      body = parsed;
     } catch {
       return c.json({ error: { message: "Invalid JSON body", type: "invalid_request_error" } }, 400);
+    }
+    if (body.model !== undefined && (typeof body.model !== "string" || !body.model)) {
+      return c.json({ error: { message: "model must be a non-empty string", type: "invalid_request_error" } }, 400);
+    }
+    if (typeof body.input !== "string" && !Array.isArray(body.input)) {
+      return c.json({ error: { message: "input is required", type: "invalid_request_error" } }, 400);
     }
 
     let chatBody: Record<string, unknown>;
@@ -39,12 +48,7 @@ export function responsesRoute(pool: KeyPool) {
       (typeof body.user === "string" ? body.user : undefined);
 
     // 客户端断开（可用时）→ 中止上游请求/流
-    const ctrl = new AbortController();
-    const rawSignal = c.req.raw.signal;
-    if (rawSignal) {
-      if (rawSignal.aborted) ctrl.abort();
-      else rawSignal.addEventListener("abort", () => ctrl.abort(), { once: true });
-    }
+    const ctrl = clientAbortController(c);
 
     const { acquired, error } = await acquireAndForward(chatBody, pool, sessionKey, ctrl);
     if (!acquired) {
@@ -69,10 +73,7 @@ export function responsesRoute(pool: KeyPool) {
     });
 
     if (clientStream) {
-      c.header("Content-Type", "text/event-stream");
-      c.header("Cache-Control", "no-cache");
-      c.header("Connection", "keep-alive");
-      c.header("X-Accel-Buffering", "no");
+      setSseHeaders(c);
       const ts = backpressuredTransform();
       (async () => {
         const writer = ts.writable.getWriter();
@@ -89,6 +90,7 @@ export function responsesRoute(pool: KeyPool) {
           ctrl.abort();
           log("warn", "Responses 流式中断", { msg: (e as Error).message, clientAbort });
           if (!clientAbort) {
+            pool.markFailed(acquired.state, 500);
             try {
               await writer.write(enc.encode(converter.finish("failed", "upstream stream interrupted")));
             } catch {
@@ -103,13 +105,13 @@ export function responsesRoute(pool: KeyPool) {
       return c.body(ts.readable);
     }
 
-    const chunks: ChatChunk[] = [];
+    const converter = new ResponsesStreamConverter(model);
     let aggBytes = 0;
     try {
       for await (const ch of iterateChunks(acquired.result.body)) {
         aggBytes += estimateChunkBytes(ch);
         if (aggBytes > MAX_AGGREGATE_BYTES) throw new AggregateTooLargeError();
-        chunks.push(ch);
+        converter.feed(ch);
       }
     } catch (e) {
       log("warn", "responses 非流式聚合失败", { msg: (e as Error).message });
@@ -119,6 +121,7 @@ export function responsesRoute(pool: KeyPool) {
           413 as ContentfulStatusCode,
         );
       }
+      pool.markFailed(acquired.state, 500);
       return c.json(
         { error: { message: "upstream stream error", type: "upstream_error" } },
         502 as ContentfulStatusCode,
@@ -127,8 +130,6 @@ export function responsesRoute(pool: KeyPool) {
       pool.release(acquired.state);
     }
 
-    const converter = new ResponsesStreamConverter(model);
-    for (const ch of chunks) converter.feed(ch);
     return c.json(converter.getNonStreamResponse());
   });
 

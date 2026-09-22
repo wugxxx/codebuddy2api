@@ -3,17 +3,17 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { log, ensureReasoningEffort, sessionTail } from "../config";
 import { acquireAndForward, iterateChunks, discardBody } from "../relay";
 import {
-  aggregateChunks,
+  ChatAggregator,
   encodeChunk,
   DONE_FRAME,
   estimateChunkBytes,
   MAX_AGGREGATE_BYTES,
   AggregateTooLargeError,
   backpressuredTransform,
-  type ChatChunk,
 } from "../sse";
 import { moderationJson } from "../moderation";
 import type { KeyPool } from "../pool";
+import { clientAbortController, isRecord, setSseHeaders } from "./common";
 
 const STREAM_ERROR_FRAME = `data: ${JSON.stringify({
   error: { message: "upstream stream interrupted", type: "upstream_error" },
@@ -25,9 +25,14 @@ export function chatRoute(pool: KeyPool) {
   app.post("/v1/chat/completions", async (c) => {
     let body: Record<string, unknown>;
     try {
-      body = await c.req.json();
+      const parsed: unknown = await c.req.json();
+      if (!isRecord(parsed)) throw new TypeError("body must be an object");
+      body = parsed;
     } catch {
       return c.json({ error: { message: "Invalid JSON body", type: "invalid_request_error" } }, 400);
+    }
+    if (typeof body.model !== "string" || !body.model || !Array.isArray(body.messages)) {
+      return c.json({ error: { message: "model and messages are required", type: "invalid_request_error" } }, 400);
     }
 
     const clientStream = body.stream === true;
@@ -36,12 +41,7 @@ export function chatRoute(pool: KeyPool) {
       (typeof body.user === "string" ? body.user : undefined);
 
     // 客户端断开（可用时）→ 中止上游请求/流
-    const ctrl = new AbortController();
-    const rawSignal = c.req.raw.signal;
-    if (rawSignal) {
-      if (rawSignal.aborted) ctrl.abort();
-      else rawSignal.addEventListener("abort", () => ctrl.abort(), { once: true });
-    }
+    const ctrl = clientAbortController(c);
 
     ensureReasoningEffort(body);
 
@@ -68,10 +68,7 @@ export function chatRoute(pool: KeyPool) {
     });
 
     if (clientStream) {
-      c.header("Content-Type", "text/event-stream");
-      c.header("Cache-Control", "no-cache");
-      c.header("Connection", "keep-alive");
-      c.header("X-Accel-Buffering", "no");
+      setSseHeaders(c);
       const ts = backpressuredTransform();
       (async () => {
         const writer = ts.writable.getWriter();
@@ -86,6 +83,7 @@ export function chatRoute(pool: KeyPool) {
           ctrl.abort();
           log("warn", "流式透传中断", { msg: (e as Error).message, clientAbort });
           if (!clientAbort) {
+            pool.markFailed(acquired.state, 500);
             try {
               await writer.write(enc.encode(STREAM_ERROR_FRAME));
             } catch {
@@ -100,13 +98,13 @@ export function chatRoute(pool: KeyPool) {
       return c.body(ts.readable);
     }
 
-    const chunks: ChatChunk[] = [];
+    const aggregator = new ChatAggregator();
     let aggBytes = 0;
     try {
       for await (const ch of iterateChunks(acquired.result.body)) {
         aggBytes += estimateChunkBytes(ch);
         if (aggBytes > MAX_AGGREGATE_BYTES) throw new AggregateTooLargeError();
-        chunks.push(ch);
+        aggregator.push(ch);
       }
     } catch (e) {
       log("warn", "chat/completions 非流式聚合失败", { msg: (e as Error).message });
@@ -116,6 +114,7 @@ export function chatRoute(pool: KeyPool) {
           413 as ContentfulStatusCode,
         );
       }
+      pool.markFailed(acquired.state, 500);
       return c.json(
         { error: { message: "upstream stream error", type: "upstream_error" } },
         502 as ContentfulStatusCode,
@@ -124,7 +123,7 @@ export function chatRoute(pool: KeyPool) {
       pool.release(acquired.state);
     }
 
-    const agg = aggregateChunks(chunks);
+    const agg = aggregator.result();
     if (!agg) {
       return c.json(
         { error: { message: "Upstream returned empty stream", type: "upstream_error" } },

@@ -2,10 +2,11 @@ import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { log, ensureReasoningEffort, sessionTail } from "../config";
 import { acquireAndForward, iterateChunks, discardBody } from "../relay";
-import { AnthropicStreamEncoder, aggregateToAnthropic, anthropicRequestToOpenAI } from "../translate/anthropic";
-import { estimateChunkBytes, MAX_AGGREGATE_BYTES, AggregateTooLargeError, backpressuredTransform, type ChatChunk } from "../sse";
+import { AnthropicAggregator, AnthropicStreamEncoder, anthropicRequestToOpenAI } from "../translate/anthropic";
+import { estimateChunkBytes, MAX_AGGREGATE_BYTES, AggregateTooLargeError, backpressuredTransform } from "../sse";
 import { moderationJson } from "../moderation";
 import type { KeyPool } from "../pool";
+import { clientAbortController, isRecord, setSseHeaders } from "./common";
 
 const STREAM_ERROR_FRAME = `event: error\ndata: ${JSON.stringify({
   type: "error",
@@ -18,7 +19,9 @@ export function messagesRoute(pool: KeyPool) {
   app.post("/v1/messages", async (c) => {
     let req: Record<string, unknown>;
     try {
-      req = await c.req.json();
+      const parsed: unknown = await c.req.json();
+      if (!isRecord(parsed)) throw new TypeError("body must be an object");
+      req = parsed;
     } catch {
       return c.json({ type: "error", error: { type: "invalid_request_error", message: "Invalid JSON body" } }, 400);
     }
@@ -31,6 +34,9 @@ export function messagesRoute(pool: KeyPool) {
     if (typeof req.max_tokens !== "number" || req.max_tokens <= 0) {
       return c.json({ type: "error", error: { type: "invalid_request_error", message: "max_tokens is required" } }, 400);
     }
+    if (!Array.isArray(req.messages)) {
+      return c.json({ type: "error", error: { type: "invalid_request_error", message: "messages is required" } }, 400);
+    }
 
     const clientStream = req.stream === true;
     const openaiBody = anthropicRequestToOpenAI(req);
@@ -42,12 +48,7 @@ export function messagesRoute(pool: KeyPool) {
         : undefined);
 
     // 客户端断开（可用时）→ 中止上游请求/流
-    const ctrl = new AbortController();
-    const rawSignal = c.req.raw.signal;
-    if (rawSignal) {
-      if (rawSignal.aborted) ctrl.abort();
-      else rawSignal.addEventListener("abort", () => ctrl.abort(), { once: true });
-    }
+    const ctrl = clientAbortController(c);
 
     const { acquired, error } = await acquireAndForward(openaiBody, pool, sessionKey, ctrl);
     if (!acquired) {
@@ -75,10 +76,7 @@ export function messagesRoute(pool: KeyPool) {
     });
 
     if (clientStream) {
-      c.header("Content-Type", "text/event-stream");
-      c.header("Cache-Control", "no-cache");
-      c.header("Connection", "keep-alive");
-      c.header("X-Accel-Buffering", "no");
+      setSseHeaders(c);
       const ts = backpressuredTransform();
       (async () => {
         const writer = ts.writable.getWriter();
@@ -97,6 +95,7 @@ export function messagesRoute(pool: KeyPool) {
           ctrl.abort();
           log("warn", "Anthropic 流式中断", { msg: (e as Error).message, clientAbort });
           if (!clientAbort) {
+            pool.markFailed(acquired.state, 500);
             try {
               await writer.write(enc.encode(STREAM_ERROR_FRAME));
             } catch {
@@ -111,16 +110,17 @@ export function messagesRoute(pool: KeyPool) {
       return c.body(ts.readable);
     }
 
-    const chunks: ChatChunk[] = [];
+    const aggregator = new AnthropicAggregator(model);
     let aggBytes = 0;
     try {
       for await (const ch of iterateChunks(acquired.result.body)) {
         aggBytes += estimateChunkBytes(ch);
         if (aggBytes > MAX_AGGREGATE_BYTES) throw new AggregateTooLargeError();
-        chunks.push(ch);
+        aggregator.push(ch);
       }
     } catch (e) {
       log("warn", "messages 非流式聚合失败", { msg: (e as Error).message });
+      if (!(e instanceof AggregateTooLargeError)) pool.markFailed(acquired.state, 500);
       const status = e instanceof AggregateTooLargeError ? 413 : 502;
       return c.json(
         {
@@ -136,7 +136,7 @@ export function messagesRoute(pool: KeyPool) {
       pool.release(acquired.state);
     }
 
-    return c.json(aggregateToAnthropic(chunks, model));
+    return c.json(aggregator.result());
   });
 
   return app;

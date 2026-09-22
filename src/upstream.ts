@@ -46,17 +46,20 @@ export async function forwardChat(
   // 上游强制流式，这里覆盖
   const payload = { ...body, stream: true };
 
-  const ctrl = externalCtrl ?? new AbortController();
-  const t = setTimeout(() => ctrl.abort(), config.upstreamTimeoutMs);
+  const timeoutCtrl = new AbortController();
+  const signal = externalCtrl
+    ? AbortSignal.any([externalCtrl.signal, timeoutCtrl.signal])
+    : timeoutCtrl.signal;
+  const t = setTimeout(() => timeoutCtrl.abort(new Error("upstream request timeout")), config.upstreamTimeoutMs);
   try {
-    if (ctrl.signal.aborted) {
+    if (signal.aborted) {
       return { ok: false, status: 0, body: null, headers: new Headers() };
     }
     const resp = await fetch(url, {
       method: "POST",
       headers: buildHeaders(key),
       body: JSON.stringify(payload),
-      signal: ctrl.signal,
+      signal,
     });
     return {
       ok: resp.ok,
@@ -65,7 +68,7 @@ export async function forwardChat(
       headers: resp.headers,
     };
   } catch (e) {
-    log(ctrl.signal.aborted ? "debug" : "error", "上游请求异常", { msg: (e as Error).message });
+    log(signal.aborted ? "debug" : "error", "上游请求异常", { msg: (e as Error).message });
     return { ok: false, status: 0, body: null, headers: new Headers() };
   } finally {
     clearTimeout(t);
@@ -75,9 +78,29 @@ export async function forwardChat(
 /** 读取上游错误响应体（非 SSE 时用于诊断） */
 export async function readError(resp: { body: ReadableStream<Uint8Array> | null }): Promise<string> {
   if (!resp.body) return "";
+  const maxBytes = 16 * 1024;
+  const reader = resp.body.getReader();
   const dec = new TextDecoder();
   let out = "";
-  for await (const chunk of resp.body) out += dec.decode(chunk, { stream: true });
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - bytes;
+      if (remaining <= 0) break;
+      const part = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      bytes += part.byteLength;
+      out += dec.decode(part, { stream: true });
+      if (bytes >= maxBytes) break;
+    }
+    out += dec.decode();
+  } catch (e) {
+    log("debug", "读取上游错误响应失败", { msg: (e as Error).message });
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
   return out.slice(0, 500);
 }
 
@@ -124,6 +147,9 @@ export async function fetchModelCatalog(key: string): Promise<ModelInfo[] | null
 const MODEL_TTL_MS = 60_000;
 let cachedModels: ModelInfo[] = [];
 let cachedAt = 0;
+let lastAttemptAt = 0;
+let refreshInFlight: Promise<ModelInfo[]> | null = null;
+const MODEL_RETRY_BACKOFF_MS = 10_000;
 
 export function getCachedModels(): ModelInfo[] {
   return cachedModels;
@@ -132,18 +158,29 @@ export function getCachedModels(): ModelInfo[] {
 /** 超过 TTL 则重新拉取；拉取失败不清空已有缓存（"没有就是没有"仅在首次/彻底失败时为空）。
  *  依次尝试池中的 key，取第一个能成功返回目录的。 */
 export async function refreshModels(keys: string[]): Promise<ModelInfo[]> {
-  if (Date.now() - cachedAt < MODEL_TTL_MS) return cachedModels;
-  for (const key of keys) {
-    const list = await fetchModelCatalog(key);
-    if (list && list.length) {
-      cachedModels = list;
-      cachedAt = Date.now();
-      log("info", `模型目录已同步：${list.length} 个`);
-      break;
+  const now = Date.now();
+  if (cachedAt > 0 && now - cachedAt < MODEL_TTL_MS) return cachedModels;
+  if (refreshInFlight) return refreshInFlight;
+  if (lastAttemptAt > 0 && now - lastAttemptAt < MODEL_RETRY_BACKOFF_MS) return cachedModels;
+
+  refreshInFlight = (async () => {
+    lastAttemptAt = Date.now();
+    for (const key of keys) {
+      const list = await fetchModelCatalog(key);
+      if (list !== null) {
+        cachedModels = list;
+        cachedAt = Date.now();
+        log("info", `模型目录已同步：${list.length} 个`);
+        return cachedModels;
+      }
     }
+    if (cachedAt === 0) log("warn", "模型目录为空（所有 key 均未返回）");
+    return cachedModels;
+  })();
+
+  try {
+    return await refreshInFlight;
+  } finally {
+    refreshInFlight = null;
   }
-  if (cachedAt === 0) {
-    log("warn", "模型目录为空（所有 key 均未返回）");
-  }
-  return cachedModels;
 }

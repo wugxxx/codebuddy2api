@@ -70,13 +70,13 @@ function translateMessage(role: string, content: unknown): Array<Record<string, 
 
   const parts: Array<Record<string, unknown>> = [];
   const toolResults: Array<Record<string, unknown>> = [];
-  const assistantTexts: string[] = [];
   const toolCalls: Array<Record<string, unknown>> = [];
 
   for (const b of arr) {
     if (b.type === "text") {
-      assistantTexts.push(b.text as string);
       parts.push({ type: "text", text: b.text });
+    } else if (b.type === "thinking" && typeof b.thinking === "string") {
+      parts.push({ type: "text", text: b.thinking });
     } else if (b.type === "image") {
       const src = b.source as Record<string, unknown>;
       parts.push({
@@ -98,22 +98,14 @@ function translateMessage(role: string, content: unknown): Array<Record<string, 
 
   const out: Array<Record<string, unknown>> = [];
 
-  if (assistantTexts.length || parts.some((p) => p.type === "image_url")) {
-    const textContent = assistantTexts.length === 1 ? assistantTexts[0] : assistantTexts.join("\n");
-    const textParts = parts.filter((p) => p.type === "text" || p.type === "image_url");
-    if (textParts.length === 1 && textParts[0].type === "text") {
-      out.push({ role, content: textContent });
-    } else if (textParts.length > 0) {
-      out.push({ role, content: textParts });
-    }
-  }
-
-  if (toolCalls.length) {
-    out.push({ role: "assistant", tool_calls: toolCalls });
-  }
-
-  for (const tr of toolResults) {
-    out.push(tr);
+  if (role === "assistant") {
+    const message: Record<string, unknown> = { role: "assistant", content: openAiContent(parts) };
+    if (toolCalls.length) message.tool_calls = toolCalls;
+    if (parts.length || toolCalls.length) out.push(message);
+  } else {
+    // OpenAI 要求 tool 消息紧跟产生 tool_calls 的 assistant 消息，附加用户文本放在其后。
+    out.push(...toolResults);
+    if (parts.length) out.push({ role, content: openAiContent(parts) });
   }
 
   if (!out.length) {
@@ -123,18 +115,29 @@ function translateMessage(role: string, content: unknown): Array<Record<string, 
   return out;
 }
 
+function openAiContent(parts: Array<Record<string, unknown>>): string | Array<Record<string, unknown>> {
+  if (parts.length === 0) return "";
+  if (parts.length === 1 && parts[0].type === "text") return String(parts[0].text ?? "");
+  return parts;
+}
+
 // ───────────────────────────── 响应：OpenAI chunk → Anthropic SSE ─────────────────────────────
 
-type BlockType = "thinking" | "text" | "tool";
-interface OpenBlock {
-  anthropicIndex: number;
+type BlockType = "thinking" | "text";
+interface ActiveBlock {
+  index: number;
   type: BlockType;
-  toolId?: string;
+}
+interface ToolBuffer {
+  id: string;
+  name: string;
+  args: string;
 }
 
 export class AnthropicStreamEncoder {
-  private blocks = new Map<string, OpenBlock>(); // key: "thinking"|"text"|"tool:<i>"
   private nextIndex = 0;
+  private active: ActiveBlock | null = null;
+  private tools = new Map<number, ToolBuffer>();
   private msgId: string;
   private model: string;
   private inputTokens = 0;
@@ -176,70 +179,71 @@ export class AnthropicStreamEncoder {
     const d = choice.delta ?? {};
 
     if (d.reasoning_content) {
-      out += this.openBlock("thinking", "thinking");
+      out += this.switchBlock("thinking");
       out += this.frame("content_block_delta", {
         type: "content_block_delta",
-        index: this.blocks.get("thinking")!.anthropicIndex,
+        index: this.active!.index,
         delta: { type: "thinking_delta", thinking: d.reasoning_content },
       });
     }
     if (d.content) {
-      out += this.openBlock("text", "text");
+      out += this.switchBlock("text");
       out += this.frame("content_block_delta", {
         type: "content_block_delta",
-        index: this.blocks.get("text")!.anthropicIndex,
+        index: this.active!.index,
         delta: { type: "text_delta", text: d.content },
       });
     }
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
-        // 存储 key 用 OpenAI 的 tool_call index（跨 delta 稳定），与 tc.id 解耦
-        const key = "tool:" + tc.index;
-        const isNew = !this.blocks.has(key);
-        if (isNew) {
-          out += this.openBlock("tool", key, tc.id, tc.function?.name);
-        }
-        const blk = this.blocks.get(key)!;
-        if (tc.function?.arguments) {
-          out += this.frame("content_block_delta", {
-            type: "content_block_delta",
-            index: blk.anthropicIndex,
-            delta: { type: "input_json_delta", partial_json: tc.function.arguments },
-          });
-        }
+        const slot = this.tools.get(tc.index) ?? { id: "", name: "", args: "" };
+        if (tc.id) slot.id = tc.id;
+        if (tc.function?.name) slot.name = tc.function.name;
+        if (tc.function?.arguments) slot.args += tc.function.arguments;
+        this.tools.set(tc.index, slot);
       }
     }
     return out;
   }
 
-  private openBlock(type: BlockType, key: string, toolId?: string, toolName?: string): string {
-    if (this.blocks.has(key)) return "";
-    const idx = this.nextIndex++;
-    const contentBlock: Record<string, unknown> = { type };
-    if (type === "thinking") contentBlock.thinking = "";
-    else if (type === "text") contentBlock.text = "";
-    else if (type === "tool") {
-      contentBlock.id = toolId;
-      contentBlock.name = toolName;
-      contentBlock.input = {};
-    }
-    this.blocks.set(key, { anthropicIndex: idx, type, toolId });
-    return this.frame("content_block_start", {
+  private switchBlock(type: BlockType): string {
+    if (this.active?.type === type) return "";
+    let out = this.closeActive();
+    const index = this.nextIndex++;
+    this.active = { index, type };
+    out += this.frame("content_block_start", {
       type: "content_block_start",
-      index: idx,
-      content_block: contentBlock,
+      index,
+      content_block: type === "thinking" ? { type, thinking: "" } : { type, text: "" },
     });
+    return out;
+  }
+
+  private closeActive(): string {
+    if (!this.active) return "";
+    const out = this.frame("content_block_stop", { type: "content_block_stop", index: this.active.index });
+    this.active = null;
+    return out;
   }
 
   /** 流结束时调用，关闭所有块并发 message_delta/message_stop */
   flush(finishReason: string | null): string {
-    let out = "";
-    const order = ["thinking", "text", ...[...this.blocks.keys()].filter((k) => k.startsWith("tool:"))];
-    const seen = new Set<string>();
-    for (const k of order) {
-      if (seen.has(k) || !this.blocks.has(k)) continue;
-      seen.add(k);
-      out += this.frame("content_block_stop", { type: "content_block_stop", index: this.blocks.get(k)!.anthropicIndex });
+    let out = this.closeActive();
+    for (const [, tool] of [...this.tools.entries()].sort(([a], [b]) => a - b)) {
+      const index = this.nextIndex++;
+      out += this.frame("content_block_start", {
+        type: "content_block_start",
+        index,
+        content_block: { type: "tool_use", id: tool.id, name: tool.name, input: {} },
+      });
+      if (tool.args) {
+        out += this.frame("content_block_delta", {
+          type: "content_block_delta",
+          index,
+          delta: { type: "input_json_delta", partial_json: tool.args },
+        });
+      }
+      out += this.frame("content_block_stop", { type: "content_block_stop", index });
     }
     out += this.frame("message_delta", {
       type: "message_delta",
@@ -270,59 +274,69 @@ function mapStop(fr: string | null): string {
 }
 
 /** 非流式：把 chunk 列表聚合成单个 Anthropic message 对象 */
-export function aggregateToAnthropic(chunks: ChatChunk[], model: string): Record<string, unknown> {
-  const content: Array<Record<string, unknown>> = [];
-  let thinking = "";
-  let text = "";
-  const tools: Array<Record<string, unknown>> = [];
-  const toolArgs: Record<number, string> = {};
-  let stopReason = "end_turn";
-  let usage: Record<string, number> = {};
+export class AnthropicAggregator {
+  private thinking = "";
+  private text = "";
+  private tools: Array<Record<string, unknown>> = [];
+  private toolArgs: Record<number, string> = {};
+  private stopReason = "end_turn";
+  private usage: Record<string, number> = {};
 
-  for (const ch of chunks) {
-    if (ch.usage) usage = ch.usage;
+  constructor(private readonly model: string) {}
+
+  push(ch: ChatChunk): void {
+    if (ch.usage) this.usage = ch.usage;
     const d = ch.choices?.[0]?.delta;
     const fr = ch.choices?.[0]?.finish_reason;
-    if (!d) continue;
-    if (d.reasoning_content) thinking += d.reasoning_content;
-    if (d.content) text += d.content;
+    if (!d) return;
+    if (d.reasoning_content) this.thinking += d.reasoning_content;
+    if (d.content) this.text += d.content;
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
-        if (!toolArgs[tc.index]) {
-          toolArgs[tc.index] = "";
-          tools[tc.index] = { type: "tool_use", id: tc.id, name: tc.function?.name, input: {} };
+        if (!(tc.index in this.toolArgs)) {
+          this.toolArgs[tc.index] = "";
+          this.tools[tc.index] = { type: "tool_use", id: tc.id, name: tc.function?.name, input: {} };
         }
-        if (tc.function?.arguments) toolArgs[tc.index] += tc.function.arguments;
+        if (tc.id) this.tools[tc.index].id = tc.id;
+        if (tc.function?.name) this.tools[tc.index].name = tc.function.name;
+        if (tc.function?.arguments) this.toolArgs[tc.index] += tc.function.arguments;
       }
     }
-    if (fr) stopReason = mapStop(fr);
+    if (fr) this.stopReason = mapStop(fr);
   }
 
-  if (thinking) content.push({ type: "thinking", thinking });
-  if (text) content.push({ type: "text", text });
-  for (const idx of Object.keys(toolArgs)
-    .map(Number)
-    .sort((a, b) => a - b)) {
-    let input: unknown = {};
-    try {
-      input = JSON.parse(toolArgs[idx] || "{}");
-    } catch {
-      input = {};
+  result(): Record<string, unknown> {
+    const content: Array<Record<string, unknown>> = [];
+    if (this.thinking) content.push({ type: "thinking", thinking: this.thinking });
+    if (this.text) content.push({ type: "text", text: this.text });
+    for (const idx of Object.keys(this.toolArgs).map(Number).sort((a, b) => a - b)) {
+      let input: unknown = {};
+      try {
+        input = JSON.parse(this.toolArgs[idx] || "{}");
+      } catch {
+        input = {};
+      }
+      content.push({ ...this.tools[idx], input });
     }
-    content.push({ ...(tools[idx] as Record<string, unknown>), input });
-  }
 
-  return {
-    id: "msg_" + Math.random().toString(36).slice(2, 18),
-    type: "message",
-    role: "assistant",
-    model,
-    content,
-    stop_reason: stopReason,
-    stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens ?? 0,
-      output_tokens: usage.completion_tokens ?? 0,
-    },
-  };
+    return {
+      id: "msg_" + Math.random().toString(36).slice(2, 18),
+      type: "message",
+      role: "assistant",
+      model: this.model,
+      content,
+      stop_reason: this.stopReason,
+      stop_sequence: null,
+      usage: {
+        input_tokens: this.usage.prompt_tokens ?? 0,
+        output_tokens: this.usage.completion_tokens ?? 0,
+      },
+    };
+  }
+}
+
+export function aggregateToAnthropic(chunks: ChatChunk[], model: string): Record<string, unknown> {
+  const aggregator = new AnthropicAggregator(model);
+  for (const chunk of chunks) aggregator.push(chunk);
+  return aggregator.result();
 }

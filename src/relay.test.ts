@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { acquireAndForward, detectModeration, iterateChunks, discardBody } from "./relay";
 import { KeyPool } from "./pool";
 import { sseFrame, chunk, streamOf, sseResponse, chatStreamText } from "./testutils";
+import { config } from "./config";
 
 const enc = new TextEncoder();
 const origFetch = globalThis.fetch;
@@ -102,6 +103,37 @@ describe("iterateChunks", () => {
     const ids: string[] = [];
     for await (const c of iterateChunks(streamOf(text))) ids.push(c.id);
     assert.deepEqual(ids, ["c1", "c2"]);
+  });
+
+  it("EOF 前没有 [DONE] 时拒绝把截断流当成功", async () => {
+    const text = sseFrame(chunk("c1", { content: "partial" }));
+    await assert.rejects(async () => {
+      for await (const _ of iterateChunks(streamOf(text))) {
+        // consume
+      }
+    }, /before \[DONE\]/);
+  });
+
+  it("只有 [DONE]、没有合法 chunk 时视为无效流", async () => {
+    await assert.rejects(async () => {
+      for await (const _ of iterateChunks(streamOf("data: [DONE]"))) {
+        // consume
+      }
+    }, /no valid chunks/);
+  });
+
+  it("流空闲超时后失败", async () => {
+    const previous = config.streamIdleTimeoutMs;
+    config.streamIdleTimeoutMs = 10;
+    try {
+      await assert.rejects(async () => {
+        for await (const _ of iterateChunks(hangStream(""))) {
+          // consume
+        }
+      }, /idle/);
+    } finally {
+      config.streamIdleTimeoutMs = previous;
+    }
   });
 
   it("[DONE] 后连接保持也能正常结束（不依赖 EOF）", async () => {
@@ -240,7 +272,34 @@ describe("acquireAndForward", () => {
     assert.equal(acquired, null);
     assert.equal(error!.status, 400);
     assert.equal(fetchCalls, 1);
+    assert.equal(pool.states[0].cooldownUntil, 0);
     assert.equal(pool.states[1].inflight, 0);
+  });
+
+  it("单次请求超时后切换到第二个 key", async () => {
+    const previous = config.upstreamTimeoutMs;
+    config.upstreamTimeoutMs = 10;
+    const pool = new KeyPool(["ck_a", "ck_b"]);
+    let fetchCalls = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        return await new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }
+      return sseResponse([chatStreamText("ok")], 200);
+    }) as typeof fetch;
+    try {
+      const ctrl = new AbortController();
+      const { acquired } = await acquireAndForward({ model: "m", messages: [] }, pool, undefined, ctrl);
+      assert.equal(fetchCalls, 2);
+      assert.equal(ctrl.signal.aborted, false);
+      assert.equal(acquired?.state.id, pool.states[1].id);
+      pool.release(acquired!.state);
+    } finally {
+      config.upstreamTimeoutMs = previous;
+    }
   });
 
   it("审核命中：返回 moderation 标记，body 可被 discardBody 取消", async () => {

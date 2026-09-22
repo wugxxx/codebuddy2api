@@ -28,7 +28,7 @@ docker run -p 8787:8787 -e GATEWAY_API_KEYS=sk-xxx -e CODEBUDDY_API_KEYS=ck_a,ck
 
 There is no linter. The verification gate is **`npm run typecheck` and `npm test` must pass**, plus a manual smoke test against a live key (see "Manual smoke test" below).
 
-Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`. Optional: `DEFAULT_REASONING_EFFORT` (default reasoning strength, `high` by default; empty disables injection), `DESENSITIZE_TOOLS` (also desensitize tool descriptions, `off` by default), `HOST` (default `0.0.0.0`). Full table in `README.md`.
+Config comes from `.env` (see `.env.example`). Required to run: `GATEWAY_API_KEYS` and `CODEBUDDY_API_KEYS`. Anonymous mode requires the explicit `ALLOW_UNAUTHENTICATED=true` opt-in. Optional: `DEFAULT_REASONING_EFFORT` (default reasoning strength, `high` by default; empty disables injection), `DESENSITIZE_TOOLS` (also desensitize tool descriptions, `off` by default), `HOST` (default `0.0.0.0`), `STREAM_IDLE_TIMEOUT_MS`, and `REQUEST_BODY_LIMIT_BYTES`. Full table in `README.md`.
 
 ## Architecture
 
@@ -46,11 +46,11 @@ Key modules:
 
 | File | Responsibility |
 |---|---|
-| `src/index.ts` | Entry, Hono app, **auth middleware** (gateway API key), mounts routes, `/health`, `/v1/models`, `/admin/pool`; graceful shutdown (SIGTERM/SIGINT → 503 for new requests, wait for in-flight streams, force-exit after 30s) |
+| `src/index.ts` | `createApp()` + server entry, body limit, **auth middleware** (gateway API key), mounts routes, `/health`, `/ready`, `/v1/models`, `/admin/pool`; graceful shutdown (SIGTERM/SIGINT → 503 for new requests, wait for in-flight streams, force-exit after 30s) |
 | `src/config.ts` | Loads `.env`, exports `config` + `log()`. Auth precedence: explicit `Authorization: Bearer` → `x-api-key` header |
 | `src/pool.ts` | `KeyPool`: load-balanced selection, sticky session (1h, lazily pruned; session key = `x-codebuddy2api-session` header, falling back to the request's `user` field), failover (401/403=disable, 429=60s cooldown, 5xx=10s), per-key concurrency cap — the slot is held for the **whole stream** (released by the route when the body is consumed/cancelled, not at headers) |
 | `src/upstream.ts` | `forwardChat()`: POST to `/v2/chat/completions` with `X-API-Key` + `Authorization: Bearer` (same key) + CLI fingerprint headers; **forces `stream:true`**; accepts an external AbortController (client disconnect aborts upstream); request-phase timeout `UPSTREAM_TIMEOUT_MS` |
-| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry (stops immediately when the external controller aborted) + desensitize + bounded 4KB peek moderation detection (finish_reason=content_filter, or pattern + stream ended inside window). On success the route owns the key slot and must `pool.release()`; `iterateChunks()`: SSE → async generator of ChatChunk; `discardBody()`: cancel a body the route won't consume |
+| `src/relay.ts` | `acquireAndForward()`: key selection + pre-stream failover retry (stops immediately when the client aborted) + desensitize + bounded 4KB peek moderation detection. `iterateChunks()` enforces stream idle timeout and requires at least one valid chunk plus `[DONE]`. On success the route owns the key slot and must `pool.release()` |
 | `src/sse.ts` | `SseLineBuffer` / `parseChunk` / `encodeChunk` / `aggregateChunks` (stream→non-stream) |
 | `src/routes/chat.ts` | `POST /v1/chat/completions` — OpenAI passthrough (stream) or aggregation (non-stream) |
 | `src/routes/messages.ts` | `POST /v1/messages` — Anthropic: translate request → upstream stream → translate SSE to Anthropic events |
@@ -131,4 +131,4 @@ Expected: a content string, and a `tool_calls` array with `get_weather({city:"�
 - Touching `translate/anthropic.ts` → test BOTH stream and non-stream, AND a tool_use round trip (both directions) with **parallel tool calls** (multiple tool_result in one message). The state machine is the most regression-prone file.
 - Touching `translate/responses.ts` / `routes/responses.ts` → test BOTH stream and non-stream, AND a tool-call round trip (function call + function_call_output input). `ResponsesStreamConverter` mirrors the Anthropic state machine; `getNonStreamResponse()` must match what `feed()+finish()` would emit.
 - Models → fully dynamic, no config: `/v1/models` fetches `/v3/config` (cached 60s). New upstream models appear automatically within a minute. There is no static list and no env override by design ("没有就是没有"). Note: the gateway passes `model` through to upstream **unvalidated** — `/v1/models` is display-only, so any id works at inference time regardless of the list.
-- Adding a route → register in `src/index.ts` and decide whether it's behind the auth middleware (default: yes; only `/`, `/health`, `/v1/models` are public).
+- Adding a route → register in `src/index.ts` and decide whether it's behind the auth middleware (default: yes; only `/`, `/health`, `/ready`, `/v1/models` are public).

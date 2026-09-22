@@ -64,13 +64,13 @@ describe("anthropicRequestToOpenAI", () => {
       ],
     });
     const msgs = out.messages as Array<Record<string, unknown>>;
-    assert.equal(msgs.length, 4);
+    assert.equal(msgs.length, 3);
     const img = (msgs[0].content as Array<Record<string, unknown>>)[0] as { image_url: { url: string } };
     assert.ok(img.image_url.url.startsWith("data:image/png;base64,AAAA"));
     assert.equal(msgs[1].content, "我来查");
-    assert.equal((msgs[2].tool_calls as Array<Record<string, unknown>>)[0].id, "tool_1");
-    assert.equal(msgs[3].role, "tool");
-    assert.equal(msgs[3].tool_call_id, "tool_1");
+    assert.equal((msgs[1].tool_calls as Array<Record<string, unknown>>)[0].id, "tool_1");
+    assert.equal(msgs[2].role, "tool");
+    assert.equal(msgs[2].tool_call_id, "tool_1");
   });
 
   it("tool_result 内嵌 thinking 块不丢失", () => {
@@ -88,6 +88,23 @@ describe("anthropicRequestToOpenAI", () => {
     });
     const msgs = out.messages as Array<Record<string, unknown>>;
     assert.equal(msgs[0].content, "中间推理\n结果文本");
+  });
+
+  it("tool_result 先于同一 user 消息中的附加文本输出", () => {
+    const out = anthropicRequestToOpenAI({
+      model: "m",
+      max_tokens: 10,
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: "继续" },
+          { type: "tool_result", tool_use_id: "t1", content: "ok" },
+        ],
+      }],
+    });
+    const msgs = out.messages as Array<Record<string, unknown>>;
+    assert.equal(msgs[0].role, "tool");
+    assert.deepEqual(msgs[1], { role: "user", content: "继续" });
   });
 
   it("tools 与 tool_choice 映射", () => {
@@ -148,6 +165,7 @@ describe("AnthropicStreamEncoder", () => {
     assert.match(out1, /thinking_delta/);
     assert.match(out1, /"thinking":"想"/);
     const out2 = enc.push(chunk("b", { content: "答" }));
+    assert.ok(out2.indexOf("content_block_stop") < out2.indexOf('"type":"text"'));
     assert.match(out2, /"type":"text"/);
     assert.match(out2, /text_delta/);
     const out3 = enc.push(chunk("c", {}, { finish: null, usage: { prompt_tokens: 2, completion_tokens: 3 } }));
@@ -169,17 +187,15 @@ describe("AnthropicStreamEncoder", () => {
         ],
       }),
     );
-    assert.match(out, /content_block_start/);
-    const idx0 = out.match(/"index":(\d+),"content_block":\{"type":"tool","id":"c1"/);
-    const idx1 = out.match(/"index":(\d+),"content_block":\{"type":"tool","id":"c2"/);
-    assert.ok(idx0 && idx1 && idx0[1] !== idx1[1]);
-    assert.match(out, /"partial_json":"\{\\"a\\":"/);
-    const out2 = enc.push(
+    assert.ok(!out.includes("content_block_start"));
+    enc.push(
       chunk("b", { tool_calls: [{ index: 0, function: { arguments: "1}" } }, { index: 1, function: { arguments: "{}" } }] }),
     );
-    assert.ok(!out2.includes("content_block_start"));
-    assert.match(out2, /"partial_json":"1}"/);
     const flush = enc.flush("tool_calls");
+    const idx0 = flush.match(/"index":(\d+),"content_block":\{"type":"tool_use","id":"c1"/);
+    const idx1 = flush.match(/"index":(\d+),"content_block":\{"type":"tool_use","id":"c2"/);
+    assert.ok(idx0 && idx1 && idx0[1] !== idx1[1]);
+    assert.match(flush, /"partial_json":"\{\\"a\\":1}"/);
     assert.match(flush, /"stop_reason":"tool_use"/);
   });
 

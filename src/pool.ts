@@ -5,16 +5,14 @@ export interface KeyState {
   id: string; // 短标识，日志用（key 末 8 位）
   inflight: number;
   cooldownUntil: number; // epoch ms，0=未冷却
-  consecutiveFails: number;
   totalUsed: number;
 }
 
 const STICKY_TTL_MS = 60 * 60 * 1000; // 1h
-const sessionBind = new Map<string, { keyId: string; expires: number }>();
-
 export class KeyPool {
   states: KeyState[];
   private rr = 0;
+  private sessionBind = new Map<string, { state: KeyState; expires: number }>();
 
   constructor(keys: string[]) {
     this.states = keys.map((k) => ({
@@ -22,7 +20,6 @@ export class KeyPool {
       id: "…" + k.slice(-8),
       inflight: 0,
       cooldownUntil: 0,
-      consecutiveFails: 0,
       totalUsed: 0,
     }));
   }
@@ -36,17 +33,17 @@ export class KeyPool {
     const now = Date.now();
 
     // 粘性会话表惰性清理：超过阈值时顺带扫掉过期绑定，避免长期运行缓慢增长
-    if (sessionBind.size > 512) {
-      for (const [k, v] of sessionBind) {
-        if (v.expires <= now) sessionBind.delete(k);
+    if (this.sessionBind.size > 512) {
+      for (const [k, v] of this.sessionBind) {
+        if (v.expires <= now) this.sessionBind.delete(k);
       }
     }
 
     // 1) 粘性会话：同会话尽量复用同一 key
     if (sessionKey) {
-      const bound = sessionBind.get(sessionKey);
+      const bound = this.sessionBind.get(sessionKey);
       if (bound && bound.expires > now) {
-        const s = this.states.find((x) => x.id === bound.keyId);
+        const s = bound.state;
         if (s && this.isUsable(s, now)) {
           s.inflight++;
           s.totalUsed++;
@@ -67,7 +64,7 @@ export class KeyPool {
     picked.totalUsed++;
 
     if (sessionKey) {
-      sessionBind.set(sessionKey, { keyId: picked.id, expires: now + STICKY_TTL_MS });
+      this.sessionBind.set(sessionKey, { state: picked, expires: now + STICKY_TTL_MS });
     }
     return picked;
   }
@@ -77,13 +74,11 @@ export class KeyPool {
   }
 
   markSuccess(s: KeyState) {
-    s.consecutiveFails = 0;
     s.cooldownUntil = 0;
   }
 
-  /** status: 401/403→禁用；429→冷却 60s；5xx→冷却 10s 累计失败；其它→短暂失败 */
+  /** status: 401/403→禁用；429→冷却 60s；5xx→冷却 10s；网络/超时→短暂冷却；普通 4xx 不影响 key。 */
   markFailed(s: KeyState, httpStatus: number) {
-    s.consecutiveFails++;
     if (httpStatus === 401 || httpStatus === 403) {
       log("error", `key ${s.id} 鉴权失败，永久摘除`, { status: httpStatus });
       s.cooldownUntil = Number.MAX_SAFE_INTEGER; // 永久摘除
@@ -93,9 +88,14 @@ export class KeyPool {
     } else if (httpStatus >= 500) {
       s.cooldownUntil = Date.now() + 10_000;
       log("warn", `key ${s.id} 上游 ${httpStatus}，冷却 10s`);
-    } else {
+    } else if (httpStatus === 0 || httpStatus === 408 || httpStatus === 425) {
       s.cooldownUntil = Date.now() + 2_000;
     }
+  }
+
+  availableCount(): number {
+    const now = Date.now();
+    return this.states.filter((s) => this.isUsable(s, now)).length;
   }
 
   private isUsable(s: KeyState, now: number): boolean {

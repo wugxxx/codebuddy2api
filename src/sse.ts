@@ -37,7 +37,12 @@ export class SseLineBuffer {
     return out;
   }
   tail(): string[] {
-    return this.feed("");
+    if (!this.buf) return [];
+    let line = this.buf.replace(/\r$/, "");
+    this.buf = "";
+    if (!line.startsWith("data:")) return [];
+    line = line.slice(5).trim();
+    return line ? [line] : [];
   }
 }
 
@@ -72,11 +77,11 @@ export function estimateChunkBytes(ch: ChatChunk): number {
   let n = 0;
   const d = ch.choices?.[0]?.delta;
   if (!d) return 0;
-  if (d.content) n += d.content.length;
-  if (d.reasoning_content) n += d.reasoning_content.length;
+  if (d.content) n += Buffer.byteLength(d.content, "utf8");
+  if (d.reasoning_content) n += Buffer.byteLength(d.reasoning_content, "utf8");
   for (const tc of d.tool_calls ?? []) {
-    if (tc.function?.name) n += tc.function.name.length;
-    if (tc.function?.arguments) n += tc.function.arguments.length;
+    if (tc.function?.name) n += Buffer.byteLength(tc.function.name, "utf8");
+    if (tc.function?.arguments) n += Buffer.byteLength(tc.function.arguments, "utf8");
   }
   return n;
 }
@@ -87,65 +92,66 @@ export function backpressuredTransform(
   highWaterMark = 512 * 1024,
 ): TransformStream<Uint8Array, Uint8Array> {
   return new TransformStream<Uint8Array, Uint8Array>(
-    {
-      async transform(chunk, ctrl) {
-        while (ctrl.desiredSize !== null && ctrl.desiredSize < 0) {
-          // 消费者读得太慢：等队列排空后再入队（正常路径 desiredSize>=0，零开销）
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        ctrl.enqueue(chunk);
-      },
-    },
+    { transform: (chunk, ctrl) => ctrl.enqueue(chunk) },
     undefined,
     new ByteLengthQueuingStrategy({ highWaterMark }),
   );
 }
 
 /** 把多个流式 chunk 聚合成一个非流式 chat.completion 对象 */
-export function aggregateChunks(chunks: ChatChunk[]): Record<string, unknown> | null {
-  if (chunks.length === 0) return null;
-  const first = chunks[0];
-  let content = "";
-  let reasoning = "";
-  let role = "assistant";
-  const toolCalls: Record<number, { index: number; id?: string; type: string; function: { name?: string; arguments: string } }> = {};
-  let finishReason: string | null = null;
-  let usage: Record<string, number> | null = null;
+export class ChatAggregator {
+  private first: ChatChunk | null = null;
+  private content = "";
+  private reasoning = "";
+  private role = "assistant";
+  private toolCalls: Record<number, { index: number; id?: string; type: string; function: { name?: string; arguments: string } }> = {};
+  private finishReason: string | null = null;
+  private usage: Record<string, number> | null = null;
 
-  for (const c of chunks) {
+  push(c: ChatChunk): void {
+    this.first ??= c;
     const ch = c.choices?.[0];
     if (!ch) {
-      if (c.usage) usage = c.usage;
-      continue;
+      if (c.usage) this.usage = c.usage;
+      return;
     }
     const d = ch.delta ?? {};
-    if (d.role) role = d.role;
-    if (d.content) content += d.content;
-    if (d.reasoning_content) reasoning += d.reasoning_content;
+    if (d.role) this.role = d.role;
+    if (d.content) this.content += d.content;
+    if (d.reasoning_content) this.reasoning += d.reasoning_content;
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
-        const slot = toolCalls[tc.index] ?? { index: tc.index, type: "function", function: { arguments: "" } };
+        const slot = this.toolCalls[tc.index] ?? { index: tc.index, type: "function", function: { arguments: "" } };
         if (tc.id) slot.id = tc.id;
         if (tc.function?.name) slot.function.name = tc.function.name;
         if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
-        toolCalls[tc.index] = slot;
+        this.toolCalls[tc.index] = slot;
       }
     }
-    if (ch.finish_reason) finishReason = ch.finish_reason;
-    if (c.usage) usage = c.usage;
+    if (ch.finish_reason) this.finishReason = ch.finish_reason;
+    if (c.usage) this.usage = c.usage;
   }
 
-  const message: Record<string, unknown> = { role, content: content || null };
-  if (reasoning) message["reasoning_content"] = reasoning;
-  const tcList = Object.values(toolCalls).sort((a, b) => a.index - b.index);
-  if (tcList.length) message["tool_calls"] = tcList;
+  result(): Record<string, unknown> | null {
+    if (!this.first) return null;
+    const message: Record<string, unknown> = { role: this.role, content: this.content || null };
+    if (this.reasoning) message.reasoning_content = this.reasoning;
+    const tcList = Object.values(this.toolCalls).sort((a, b) => a.index - b.index);
+    if (tcList.length) message.tool_calls = tcList;
 
-  return {
-    id: first.id,
-    object: "chat.completion",
-    created: first.created ?? Math.floor(Date.now() / 1000),
-    model: first.model,
-    choices: [{ index: 0, message, finish_reason: finishReason ?? "stop" }],
-    usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-  };
+    return {
+      id: this.first.id,
+      object: "chat.completion",
+      created: this.first.created ?? Math.floor(Date.now() / 1000),
+      model: this.first.model,
+      choices: [{ index: 0, message, finish_reason: this.finishReason ?? "stop" }],
+      usage: this.usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    };
+  }
+}
+
+export function aggregateChunks(chunks: ChatChunk[]): Record<string, unknown> | null {
+  const aggregator = new ChatAggregator();
+  for (const chunk of chunks) aggregator.push(chunk);
+  return aggregator.result();
 }

@@ -26,7 +26,17 @@ export function responsesRequestToChat(body: Record<string, unknown>): Record<st
 
   const tools = body.tools;
   if (Array.isArray(tools)) chat.tools = convertToolsForChat(tools);
-  if (body.tool_choice !== undefined) chat.tool_choice = body.tool_choice;
+  if (body.tool_choice !== undefined) {
+    const choice = body.tool_choice;
+    if (choice && typeof choice === "object") {
+      const item = choice as Record<string, unknown>;
+      chat.tool_choice = item.type === "function" && typeof item.name === "string"
+        ? { type: "function", function: { name: item.name } }
+        : choice;
+    } else {
+      chat.tool_choice = choice;
+    }
+  }
 
   for (const key of [
     "temperature",
@@ -67,6 +77,22 @@ function extractContent(content: unknown): string {
     return parts.join("") || String(content);
   }
   return String(content ?? "");
+}
+
+function convertMessageContent(content: unknown): string | Array<Record<string, unknown>> {
+  if (!Array.isArray(content)) return extractContent(content);
+  const parts: Array<Record<string, unknown>> = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const item = part as Record<string, unknown>;
+    if ((item.type === "input_text" || item.type === "text" || item.type === "output_text") && typeof item.text === "string") {
+      parts.push({ type: "text", text: item.text });
+    } else if (item.type === "input_image" && typeof item.image_url === "string") {
+      parts.push({ type: "image_url", image_url: { url: item.image_url } });
+    }
+  }
+  if (parts.length === 1 && parts[0].type === "text") return String(parts[0].text ?? "");
+  return parts;
 }
 
 function extractOutputText(parts: unknown): string {
@@ -111,12 +137,12 @@ function convertInputItems(items: unknown[]): Array<Record<string, unknown>> {
 
     if (type === undefined && (role === "user" || role === "system" || role === "developer")) {
       flushAssistant();
-      messages.push({ role: role === "developer" ? "system" : role, content: extractContent(it.content) });
+      messages.push({ role: role === "developer" ? "system" : role, content: convertMessageContent(it.content) });
       continue;
     }
     if (type === "message" && (role === "user" || role === "system" || role === "developer")) {
       flushAssistant();
-      messages.push({ role: role === "developer" ? "system" : role, content: extractContent(it.content) });
+      messages.push({ role: role === "developer" ? "system" : role, content: convertMessageContent(it.content) });
       continue;
     }
     if (type === "message" && role === "assistant") {
@@ -147,7 +173,7 @@ function convertInputItems(items: unknown[]): Array<Record<string, unknown>> {
       messages.push({
         role: "tool",
         tool_call_id: (it.call_id as string) ?? "",
-        content: (it.output as string) ?? "",
+        content: typeof it.output === "string" ? it.output : JSON.stringify(it.output ?? ""),
       });
       continue;
     }
@@ -188,6 +214,8 @@ interface ToolCallSlot {
   emitted: boolean;
 }
 
+type ResponseStatus = "completed" | "failed" | "incomplete";
+
 /** 把上游 Chat SSE 流（ChatChunk）实时转成 Responses API 事件流。 */
 export class ResponsesStreamConverter {
   private respId = randId("resp_");
@@ -198,9 +226,17 @@ export class ResponsesStreamConverter {
   private emittedCreated = false;
   private emittedMsgItem = false;
   private emittedContentPart = false;
+  private emittedReasoningItem = false;
+  private emittedReasoningPart = false;
 
   private content = "";
+  private reasoning = "";
   private toolCalls: Record<number, ToolCallSlot> = {};
+  private messageOutputIdx: number | null = null;
+  private reasoningOutputIdx: number | null = null;
+  private reasoningId = randId("rs_");
+  private nextOutputIdx = 0;
+  private sequence = 0;
   private finishReason: string | null = null;
   private usage: Record<string, number> | null = null;
 
@@ -225,18 +261,45 @@ export class ResponsesStreamConverter {
       const delta = choice.delta ?? {};
       const finish = choice.finish_reason;
 
+      const reasoning = delta.reasoning_content;
+      if (reasoning) {
+        if (!this.emittedReasoningItem) {
+          this.reasoningOutputIdx = this.nextOutputIdx++;
+          events.push(this.evt("response.output_item.added", {
+            output_index: this.reasoningOutputIdx,
+            item: this.reasoningItem("in_progress", true),
+          }));
+          this.emittedReasoningItem = true;
+        }
+        if (!this.emittedReasoningPart) {
+          events.push(this.evt("response.reasoning_summary_part.added", {
+            output_index: this.reasoningOutputIdx,
+            summary_index: 0,
+            part: { type: "summary_text", text: "" },
+          }));
+          this.emittedReasoningPart = true;
+        }
+        this.reasoning += reasoning;
+        events.push(this.evt("response.reasoning_summary_text.delta", {
+          output_index: this.reasoningOutputIdx,
+          summary_index: 0,
+          delta: reasoning,
+        }));
+      }
+
       const content = delta.content;
       if (content) {
         if (!this.emittedMsgItem) {
+          this.messageOutputIdx = this.nextOutputIdx++;
           events.push(this.evt("response.output_item.added", {
-            output_index: 0,
+            output_index: this.messageOutputIdx,
             item: this.msgItem("in_progress", true),
           }));
           this.emittedMsgItem = true;
         }
         if (!this.emittedContentPart) {
           events.push(this.evt("response.content_part.added", {
-            output_index: 0,
+            output_index: this.messageOutputIdx,
             content_index: 0,
             part: { type: "output_text", text: "", annotations: [] },
           }));
@@ -244,7 +307,7 @@ export class ResponsesStreamConverter {
         }
         this.content += content;
         events.push(this.evt("response.output_text.delta", {
-          output_index: 0,
+          output_index: this.messageOutputIdx,
           content_index: 0,
           delta: content,
         }));
@@ -253,14 +316,12 @@ export class ResponsesStreamConverter {
       for (const tc of delta.tool_calls ?? []) {
         const idx = tc.index ?? 0;
         if (!this.toolCalls[idx]) {
-          const base = this.emittedMsgItem || this.content ? 1 : 0;
-          const oi = base + Object.keys(this.toolCalls).length;
           this.toolCalls[idx] = {
             id: tc.id ?? "",
             name: "",
             args: "",
             fcId: randId("fc_"),
-            outputIdx: oi,
+            outputIdx: this.nextOutputIdx++,
             emitted: false,
           };
         }
@@ -290,27 +351,47 @@ export class ResponsesStreamConverter {
     return events.join("");
   }
 
-  /** 流结束：收尾已打开的 item 并发出 response.completed。
-   *  status 为 "failed" 时（流中断）在 response 上带 error 字段，客户端可据此判定失败而非正常完成。 */
-  finish(status: "completed" | "failed" = "completed", errorMessage?: string): string {
+  /** 流结束：收尾已打开的 item，并按最终状态发出 completed/incomplete/failed 事件。 */
+  finish(status?: ResponseStatus, errorMessage?: string): string {
     const events: string[] = [];
+    const finalStatus = status ?? this.statusFromFinishReason();
+    const itemStatus = finalStatus === "completed" ? "completed" : "incomplete";
+
+    if (this.emittedReasoningPart) {
+      events.push(this.evt("response.reasoning_summary_text.done", {
+        output_index: this.reasoningOutputIdx,
+        summary_index: 0,
+        text: this.reasoning,
+      }));
+      events.push(this.evt("response.reasoning_summary_part.done", {
+        output_index: this.reasoningOutputIdx,
+        summary_index: 0,
+        part: { type: "summary_text", text: this.reasoning },
+      }));
+    }
+    if (this.emittedReasoningItem) {
+      events.push(this.evt("response.output_item.done", {
+        output_index: this.reasoningOutputIdx,
+        item: this.reasoningItem(itemStatus),
+      }));
+    }
 
     if (this.emittedContentPart) {
       events.push(this.evt("response.output_text.done", {
-        output_index: 0,
+        output_index: this.messageOutputIdx,
         content_index: 0,
         text: this.content,
       }));
       events.push(this.evt("response.content_part.done", {
-        output_index: 0,
+        output_index: this.messageOutputIdx,
         content_index: 0,
         part: { type: "output_text", text: this.content, annotations: [] },
       }));
     }
     if (this.emittedMsgItem) {
       events.push(this.evt("response.output_item.done", {
-        output_index: 0,
-        item: this.msgItem("completed"),
+        output_index: this.messageOutputIdx,
+        item: this.msgItem(itemStatus),
       }));
     }
     for (const idx of Object.keys(this.toolCalls).map(Number).sort((a, b) => a - b)) {
@@ -322,19 +403,19 @@ export class ResponsesStreamConverter {
       }));
       events.push(this.evt("response.output_item.done", {
         output_index: tc.outputIdx,
-        item: this.fcItem(tc, "completed"),
+        item: this.fcItem(tc, itemStatus),
       }));
     }
-    events.push(this.evt("response.completed", { response: this.responseObj(status, errorMessage) }));
+    events.push(this.evt(`response.${finalStatus}`, { response: this.responseObj(finalStatus, errorMessage) }));
     return events.join("");
   }
 
   getNonStreamResponse(): Record<string, unknown> {
-    return this.responseObj("completed");
+    return this.responseObj(this.statusFromFinishReason());
   }
 
   private evt(type: string, data: Record<string, unknown>): string {
-    return `data: ${JSON.stringify({ type, ...data })}\n\n`;
+    return `data: ${JSON.stringify({ type, sequence_number: this.sequence++, ...data })}\n\n`;
   }
 
   private msgItem(status: string, empty = false): Record<string, unknown> {
@@ -361,12 +442,31 @@ export class ResponsesStreamConverter {
     };
   }
 
+  private reasoningItem(status: string, empty = false): Record<string, unknown> {
+    return {
+      type: "reasoning",
+      id: this.reasoningId,
+      status,
+      summary: empty ? [] : [{ type: "summary_text", text: this.reasoning }],
+    };
+  }
+
+  private statusFromFinishReason(): ResponseStatus {
+    return this.finishReason === "length" ? "incomplete" : "completed";
+  }
+
   private responseObj(status: string, errorMessage?: string): Record<string, unknown> {
-    const output: unknown[] = [];
-    if (this.emittedMsgItem || this.content) output.push(this.msgItem(status));
+    const itemStatus = status === "failed" || status === "incomplete" ? "incomplete" : status;
+    const output: Array<{ index: number; item: unknown }> = [];
+    if (this.emittedReasoningItem && this.reasoningOutputIdx !== null) {
+      output.push({ index: this.reasoningOutputIdx, item: this.reasoningItem(itemStatus) });
+    }
+    if ((this.emittedMsgItem || this.content) && this.messageOutputIdx !== null) {
+      output.push({ index: this.messageOutputIdx, item: this.msgItem(itemStatus) });
+    }
     for (const idx of Object.keys(this.toolCalls).map(Number).sort((a, b) => a - b)) {
       const tc = this.toolCalls[idx];
-      if (tc.emitted) output.push(this.fcItem(tc, status));
+      if (tc.emitted) output.push({ index: tc.outputIdx, item: this.fcItem(tc, itemStatus) });
     }
 
     let usage: Record<string, unknown> | null = null;
@@ -387,10 +487,11 @@ export class ResponsesStreamConverter {
       created_at: this.createdAt,
       status,
       model: this.model,
-      output,
+      output: output.sort((a, b) => a.index - b.index).map((entry) => entry.item),
       parallel_tool_calls: true,
       usage,
     };
+    if (status === "incomplete") resp.incomplete_details = { reason: "max_output_tokens" };
     if (errorMessage) {
       resp.error = { code: "upstream_error", message: errorMessage };
     }

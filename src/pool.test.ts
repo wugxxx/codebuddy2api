@@ -68,4 +68,13 @@ describe("KeyPool", () => {
     p.markFailed(s, 500);
     assert.equal(p.acquire(), null);
   });
+
+  it("普通客户端 4xx 不冷却健康 key", () => {
+    const p = poolOf(["ck_a"]);
+    const s = p.acquire()!;
+    p.release(s);
+    p.markFailed(s, 400);
+    assert.equal(p.states[0].cooldownUntil, 0);
+    assert.ok(p.acquire());
+  });
 });

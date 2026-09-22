@@ -14,6 +14,7 @@ CodeBuddy CLI 的后端 `https://copilot.tencent.com/v2/chat/completions` 本质
   - `POST /v1/messages` —— Anthropic 兼容（双向协议转换，含 tool_use / thinking）
   - `POST /v1/responses` —— OpenAI Responses API 兼容（Codex CLI 等）
   - `GET /v1/models` —— 模型列表
+  - `GET /health` / `GET /ready` —— 存活与就绪检查
   - `GET /admin/pool` —— 账号池状态
 - 支持 **function calling**（OpenAI tools 与 Anthropic tool_use 互通）
 - 上游强制流式；客户端要非流式时网关自动聚合
@@ -62,16 +63,23 @@ kimi-k2.6 · kimi-k2.5 · minimax-m3-play · minimax-m2.7 · hy3-preview-agent �
 |---|---|---|
 | `PORT` | 监听端口 | 8787 |
 | `GATEWAY_API_KEYS` | 网关自身的访问 key，逗号分隔 | — |
+| `ALLOW_UNAUTHENTICATED` | 显式允许无网关 key 运行，仅限本地调试 | false |
 | `CODEBUDDY_API_KEYS` | CodeBuddy 上游 key 池，逗号分隔 | — |
 | `CODEBUDDY_ENDPOINT` | 上游端点 | https://copilot.tencent.com |
 | `MAX_CONCURRENCY_PER_KEY` | 每 key 并发上限（含流式期间） | 4 |
-| `UPSTREAM_TIMEOUT_MS` | 上游请求超时（毫秒） | 300000 |
+| `UPSTREAM_TIMEOUT_MS` | 单次上游请求等待响应头的超时（毫秒） | 300000 |
+| `STREAM_IDLE_TIMEOUT_MS` | 上游流两段数据之间的空闲超时（毫秒） | 120000 |
+| `REQUEST_BODY_LIMIT_BYTES` | 客户端请求体上限（字节） | 8388608 |
 | `LOG_LEVEL` | debug/info/warn/error | info |
 | `DESENSITIZE` | 敏感词脱敏：`on`(默认) 对 system/harness 消息自动插入零宽空格绕过上游审核，`off` 关闭 | on |
 | `DESENSITIZE_TOOLS` | 是否对工具描述也脱敏：`on` 开启，`off`(默认) 不处理 | off |
 | `DEFAULT_REASONING_EFFORT` | 默认思考强度 `low`/`medium`/`high`/`xhigh`；留空则不注入 | high |
 
 > `CODEBUDDY_INTERNET_ENVIRONMENT` 已弃用（不再读取），端点切换只认 `CODEBUDDY_ENDPOINT`。
+>
+> `GATEWAY_API_KEYS` 默认必填。只有显式设置 `ALLOW_UNAUTHENTICATED=true` 才会开放无鉴权访问。
+
+`/health` 只表示进程存活；`/ready` 在没有可用上游 key 时返回 503，容器健康检查使用后者。
 
 ## 开发与测试
 
